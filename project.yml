@@ -1,0 +1,33 @@
+name: M88Brain
+options:
+  bundleIdPrefix: kr.m88
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  M88Brain:
+    type: application
+    platform: iOS
+    sources:
+      - path: M88Brain
+    scheme: {}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: kr.m88.brain
+        TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: M88Brain/Info.plist
+      properties:
+        CFBundleDisplayName: M88 Brain
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSBluetoothAlwaysUsageDescription: 스마트 안경(M88)에 블루투스로 연결하려면 필요합니다.
+        UIBackgroundModes:
+          - bluetooth-central
+          - audio
+        ITSAppUsesNonExemptEncryption: false
