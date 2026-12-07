@@ -41,6 +41,7 @@ enum AudioCue {
 
     static var start: AVAudioPCMBuffer { tone([660, 880]) }
     static var stop: AVAudioPCMBuffer { tone([880, 660]) }
+    static var error: AVAudioPCMBuffer { tone([330, 0, 330]) }
 }
 
 /// 이어폰(또는 안경) 탭 = 재생/일시정지 신호를 받아 통역을 켜고 끕니다.
@@ -64,6 +65,8 @@ final class TapControl: ObservableObject {
     private var lastTap = Date.distantPast
     private var attached = false
     private var watchdog: Timer?
+    private weak var live: LiveTranslator?
+    private var pendingCue: AVAudioPCMBuffer?
     private var restartPending = false
 
     init() {
@@ -119,6 +122,7 @@ final class TapControl: ObservableObject {
     func attach(live: LiveTranslator) {
         guard !attached else { return }
         attached = true
+        self.live = live
         cancellable = live.$isRunning
             .removeDuplicates()
             .dropFirst()
@@ -144,23 +148,41 @@ final class TapControl: ObservableObject {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         lastEvent = "\(f.string(from: Date())) 탭 신호 받음"
+        let wasRunning = live?.isRunning ?? false
         stopStandby()
         onToggle?()
+        if !wasRunning {
+            // 시작했는데 2.5초 뒤에도 안 켜져 있으면 실패: 경고음 + 이유 기록
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                guard let live = self.live, !live.isRunning else { return }
+                self.lastEvent = "\(f.string(from: Date())) 시작 실패: \(live.status)"
+                self.pendingCue = AudioCue.error
+                self.restartStandby()
+            }
+        }
     }
 
     private func startStandby(cue: Bool) {
         guard enabled, !isLiveRunning, standbyEngine == nil else { return }
         let s = AVAudioSession.sharedInstance()
         do {
-            try s.setCategory(.playback, mode: .default, options: [])
-            try s.setActive(true)
+            // 통역과 같은 '녹음 가능' 모드로 켜 둬야 화면이 잠긴 상태에서도 마이크를 켤 수 있음
+            if s.category != .playAndRecord {
+                try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+            }
+            try? s.setActive(true)
             let eng = AVAudioEngine()
             let p = AVAudioPlayerNode()
             eng.attach(p)
             eng.connect(p, to: eng.mainMixerNode, format: AudioCue.format)
             eng.prepare()
             try eng.start()
-            if cue { p.scheduleBuffer(AudioCue.stop, completionHandler: nil) }
+            if let c = pendingCue {
+                p.scheduleBuffer(c, completionHandler: nil)
+                pendingCue = nil
+            } else if cue {
+                p.scheduleBuffer(AudioCue.stop, completionHandler: nil)
+            }
             p.scheduleBuffer(AudioCue.silence(), at: nil, options: .loops, completionHandler: nil)
             p.play()
             standbyEngine = eng

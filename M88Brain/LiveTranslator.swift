@@ -238,7 +238,9 @@ final class LiveTranslator: NSObject, ObservableObject {
         case .glasses:
             opts.insert(.allowBluetooth)       // 안경 마이크·스피커를 통화 모드(HFP)로
         }
-        try s.setCategory(.playAndRecord, mode: .default, options: opts)
+        if s.category != .playAndRecord || s.categoryOptions != opts || s.mode != .default {
+            try s.setCategory(.playAndRecord, mode: .default, options: opts)
+        }
         try s.setActive(true)
         if mic == .phone, let builtIn = s.availableInputs?.first(where: { $0.portType == .builtInMic }) {
             try? s.setPreferredInput(builtIn)
@@ -289,7 +291,10 @@ final class LiveTranslator: NSObject, ObservableObject {
         teardownEngine()
         let s = AVAudioSession.sharedInstance()
         try? s.overrideOutputAudioPort(.none)
-        try? s.setActive(false, options: .notifyOthersOnDeactivation)
+        // 이어폰 탭을 켜 두면 세션을 끄지 않음 (잠긴 화면에서 다시 켜려면 세션이 살아 있어야 함)
+        if isAssistant || !UserDefaults.standard.bool(forKey: "tapControl") {
+            try? s.setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     /// 마이크 소리가 3초 넘게 안 들어오면 오디오 엔진을 다시 켬 (최대 2번)
