@@ -69,6 +69,9 @@ final class LiveTranslator: NSObject, ObservableObject {
     private var converter: AVAudioConverter?
     private var lastAudioStart = Date.distantPast
     private var audioRetries = 0                  // 마이크 자동 복구 시도 횟수 (메인)
+    private var restartTimes: [Date] = []          // 엔진 재시작 시각들 (메인)
+    private var restartPending = false
+    private var restartTotal = 0
     private var lastVoice = Date.distantPast      // 마이크에 실제 말소리가 있었던 마지막 시각 (메인)
     private var interruptCount = 0                // 서버의 '끊김' 신호 횟수 (q)
     private var clearedCount = 0                  // 실제로 답변 음성을 지운 횟수 (q)
@@ -205,6 +208,9 @@ final class LiveTranslator: NSObject, ObservableObject {
         userStopped = false
         failures = 0
         audioRetries = 0
+        restartTimes = []
+        restartTotal = 0
+        restartPending = false
         isRunning = true
         q.async {
             self.sentBytes = 0
@@ -249,6 +255,11 @@ final class LiveTranslator: NSObject, ObservableObject {
         if isAssistant && toSpeaker {
             // 폰 스피커로 답할 때 자기 목소리를 다시 듣지 않도록 에코 제거
             try? input.setVoiceProcessingEnabled(true)
+            if #available(iOS 17.0, *) {
+                // 에코 제거 중에도 다른 소리를 줄이지 않게
+                input.voiceProcessingOtherAudioDuckingConfiguration =
+                    AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
+            }
         }
         let inFormat = input.outputFormat(forBus: 0)
         guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {
@@ -278,24 +289,14 @@ final class LiveTranslator: NSObject, ObservableObject {
         teardownEngine()
         let s = AVAudioSession.sharedInstance()
         try? s.overrideOutputAudioPort(.none)
-        // 카메라 모드는 카메라가 켜진 채로 세션을 끄면 다시 켤 때 마이크가 안 붙는 경우가 있어서 끄지 않음
-        if !isAssistant {
-            try? s.setActive(false, options: .notifyOthersOnDeactivation)
-        }
+        try? s.setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     /// 마이크 소리가 3초 넘게 안 들어오면 오디오 엔진을 다시 켬 (최대 2번)
     private func recoverAudio() {
         guard isRunning, audioRetries < 2, Date().timeIntervalSince(lastAudioStart) > 3 else { return }
         audioRetries += 1
-        teardownEngine()
-        do {
-            try configureSession()
-            try startAudio()
-            status = "마이크를 다시 켰어요 (\(audioRetries)/2) · \(model)"
-        } catch {
-            fail("마이크를 다시 켜지 못했어요: \(error.localizedDescription)")
-        }
+        restartAudio()
     }
 
     /// 오디오 스레드에서 호출됨
@@ -357,6 +358,10 @@ final class LiveTranslator: NSObject, ObservableObject {
     }
 
     private func teardownEngine() {
+        // 에코 제거가 남아 있으면 다른 소리(TTS 등)가 안 들리고 다음 마이크도 막혀서 먼저 끔
+        if engine.inputNode.isVoiceProcessingEnabled {
+            try? engine.inputNode.setVoiceProcessingEnabled(false)
+        }
         engine.inputNode.removeTap(onBus: 0)
         player.stop()
         keepAlive.stop()
@@ -378,16 +383,36 @@ final class LiveTranslator: NSObject, ObservableObject {
     @objc private func onEngineConfigChange(_ note: Notification) {
         guard let changed = note.object as? AVAudioEngine else { return }
         DispatchQueue.main.async {
-            guard changed === self.engine else { return }
-            // 방금 켠 직후에 오는 알림은 무시 (재시작이 반복되지 않게)
-            guard self.isRunning, Date().timeIntervalSince(self.lastAudioStart) > 1.0 else { return }
-            self.teardownEngine()
-            do {
-                try self.configureSession()
-                try self.startAudio()
-            } catch {
-                self.fail("오디오 장치가 바뀌어 통역을 멈췄어요: \(error.localizedDescription)")
-            }
+            guard changed === self.engine, self.isRunning else { return }
+            self.scheduleRestart()
+        }
+    }
+
+    /// iOS가 오디오 엔진을 멈추면(구성 변경) 잠시 뒤 다시 켬. 여러 알림이 몰려도 한 번만.
+    private func scheduleRestart() {
+        guard !restartPending else { return }
+        restartPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            self.restartPending = false
+            self.restartAudio()
+        }
+    }
+
+    private func restartAudio() {
+        guard isRunning else { return }
+        let now = Date()
+        restartTimes = restartTimes.filter { now.timeIntervalSince($0) < 15 } + [now]
+        if restartTimes.count > 5 {
+            fail("오디오 장치가 계속 바뀌어서 멈췄어요. 이어폰 연결을 확인하고 다시 시작해 주세요.")
+            return
+        }
+        restartTotal += 1
+        teardownEngine()
+        do {
+            try configureSession()
+            try startAudio()
+        } catch {
+            fail("오디오를 다시 켜지 못했어요: \(error.localizedDescription)")
         }
     }
 
@@ -548,8 +573,14 @@ final class LiveTranslator: NSObject, ObservableObject {
             let text = String(format: "보낸 소리 %.0f초 · 받은 음성 %.0f초 · 끊김 신호 %d/%d", sent, recv, clearedCount, interruptCount)
                 + (micSilent ? " · ⚠️ 마이크 소리가 안 들어와요" : "")
             DispatchQueue.main.async {
-                if self.isRunning { self.stats = text }
-                if micSilent { self.recoverAudio() }
+                guard self.isRunning else { return }
+                self.stats = text + (self.restartTotal > 0 ? " · 엔진 재시작 \(self.restartTotal)" : "")
+                // 엔진이 멈춰 있으면 다시 켬
+                if !self.engine.isRunning && Date().timeIntervalSince(self.lastAudioStart) > 1 {
+                    self.scheduleRestart()
+                } else if micSilent {
+                    self.recoverAudio()
+                }
             }
         }
         guard ready, !pending.isEmpty, let t = qTask else { return }

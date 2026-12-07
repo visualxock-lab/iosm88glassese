@@ -110,6 +110,7 @@ struct CameraLiveView: View {
     @StateObject private var assistant = LiveTranslator()
     @StateObject private var camera = CameraController()
     @AppStorage("cameraToSpeaker") private var toSpeaker = false
+    @State private var visible = false
 
     var body: some View {
         NavigationStack {
@@ -143,7 +144,6 @@ struct CameraLiveView: View {
                             assistant.stop()
                         } else {
                             if live.isRunning { live.stop() }
-                            camera.stop()   // 오디오를 먼저 켜고 카메라를 다시 켬
                             assistant.startAssistant(apiKey: settings.apiKey,
                                                      model: settings.cameraModel,
                                                      instruction: settings.cameraInstruction,
@@ -200,6 +200,7 @@ struct CameraLiveView: View {
             }
             .navigationTitle("카메라 라이브")
             .onAppear {
+                visible = true
                 let a = assistant
                 camera.onFrame = { [weak a] jpeg in
                     a?.sendVideoFrame(jpeg)
@@ -207,16 +208,13 @@ struct CameraLiveView: View {
                 camera.start()
             }
             .onDisappear {
+                visible = false
                 if assistant.isRunning { assistant.stop() }
                 camera.stop()
             }
             .onChange(of: assistant.isRunning) { running in
+                // 카메라는 탭이 보이는 동안 계속 켜 두고, 라이브 중일 때만 화면을 보냄
                 camera.sending = running
-                if running {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { camera.start() }
-                } else if !camera.running {
-                    camera.start()
-                }
             }
         }
     }
