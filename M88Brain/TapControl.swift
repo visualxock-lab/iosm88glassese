@@ -63,6 +63,8 @@ final class TapControl: ObservableObject {
     private var cancellable: AnyCancellable?
     private var lastTap = Date.distantPast
     private var attached = false
+    private var watchdog: Timer?
+    private var restartPending = false
 
     init() {
         enabled = UserDefaults.standard.bool(forKey: "tapControl")
@@ -75,11 +77,42 @@ final class TapControl: ObservableObject {
                 return .success
             }
         }
-        NotificationCenter.default.addObserver(forName: .m88AudioIdle, object: nil, queue: .main) { [weak self] _ in
-            guard let self = self, self.enabled, !self.isLiveRunning else { return }
-            self.stopStandby()
-            self.startStandby(cue: false)
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: .m88AudioIdle, object: nil, queue: .main) { [weak self] _ in
+            self?.restartStandby()
         }
+        // iOS가 오디오 구성을 바꾸며 대기 엔진을 멈추면 다시 켬 (멈춘 채로 두면 탭 신호가 음악 앱으로 감)
+        nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] note in
+            guard let self = self, let eng = note.object as? AVAudioEngine, eng === self.standbyEngine else { return }
+            self.scheduleRestart()
+        }
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+            self?.scheduleRestart()
+        }
+        // 2초마다 대기 소리가 살아 있는지 확인
+        watchdog = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.enabled, !self.isLiveRunning else { return }
+            if !(self.standbyEngine?.isRunning ?? false) {
+                self.restartStandby()
+            }
+        }
+    }
+
+    private func scheduleRestart() {
+        guard !restartPending else { return }
+        restartPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            self.restartPending = false
+            self.restartStandby()
+        }
+    }
+
+    private func restartStandby() {
+        guard enabled, !isLiveRunning else { return }
+        stopStandby()
+        startStandby(cue: false)
     }
 
     /// 통역 상태가 바뀔 때마다 대기 소리를 켜고 끔

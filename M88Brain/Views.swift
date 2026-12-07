@@ -219,7 +219,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Text("M88 Brain v0.5.4 · 오디오 엔진 복구 수정")
+                    Text("M88 Brain v0.5.5 · 잠금 화면 탭 수정")
                     Text("안경 촬영·음성 기능은 안경 계열을 확인한 뒤 추가돼요.")
                         .font(.caption).foregroundColor(.secondary)
                 }
