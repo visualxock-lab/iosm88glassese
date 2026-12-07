@@ -7,6 +7,7 @@ struct M88BrainApp: App {
     @StateObject private var speaker = Speaker()
     @StateObject private var live = LiveTranslator()
     @StateObject private var tap = TapControl()
+    @StateObject private var coach = ConversationCoach()
 
     var body: some Scene {
         WindowGroup {
@@ -16,7 +17,9 @@ struct M88BrainApp: App {
                 .environmentObject(speaker)
                 .environmentObject(live)
                 .environmentObject(tap)
+                .environmentObject(coach)
                 .onAppear {
+                    coach.attach(live: live, settings: settings)
                     tap.attach(live: live)
                     tap.onToggle = {
                         if live.isRunning {
@@ -42,10 +45,10 @@ struct ContentView: View {
                 .tabItem { Label("통역", systemImage: "waveform") }
             CameraLiveView()
                 .tabItem { Label("카메라", systemImage: "camera.viewfinder") }
+            NavigateView()
+                .tabItem { Label("길안내", systemImage: "map") }
             GeminiTestView()
                 .tabItem { Label("Gemini", systemImage: "sparkles") }
-            GlassesView()
-                .tabItem { Label("안경", systemImage: "eyeglasses") }
             SettingsView()
                 .tabItem { Label("설정", systemImage: "gearshape") }
         }

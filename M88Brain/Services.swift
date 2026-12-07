@@ -99,7 +99,7 @@ enum GeminiClient {
     }
 
     /// 여러 턴 대화 (contents: [{role, parts}])
-    static func generate(apiKey: String, model: String, contents: [[String: Any]]) async throws -> String {
+    static func generate(apiKey: String, model: String, contents: [[String: Any]], json: Bool = false) async throws -> String {
         guard !apiKey.isEmpty else { throw GeminiError.message("설정 탭에서 Gemini API 키를 먼저 저장하세요.") }
         guard model.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil,
               let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent")
@@ -107,7 +107,9 @@ enum GeminiClient {
 
         let body: [String: Any] = [
             "contents": contents,
-            "generationConfig": ["maxOutputTokens": 2048],
+            "generationConfig": json
+                ? ["maxOutputTokens": 2048, "responseMimeType": "application/json"] as [String: Any]
+                : ["maxOutputTokens": 2048] as [String: Any],
         ]
 
         var req = URLRequest(url: url)

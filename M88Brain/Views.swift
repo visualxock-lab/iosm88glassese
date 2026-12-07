@@ -8,39 +8,37 @@ struct GlassesView: View {
     @EnvironmentObject var ble: BLEManager
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    HStack {
-                        Image(systemName: "dot.radiowaves.left.and.right")
-                        Text(ble.state)
-                    }
-                    Button {
-                        if ble.isScanning { ble.stopScan() } else { ble.startScan() }
-                    } label: {
-                        Label(ble.isScanning ? "검색 멈추기" : "안경 검색 (15초)",
-                              systemImage: ble.isScanning ? "stop.circle" : "magnifyingglass")
-                    }
-                } footer: {
-                    Text("Genimiro 앱이 안경을 붙잡고 있으면 안 보일 수 있어요. Genimiro 앱을 완전히 종료하고 검색하세요. 이 화면은 안경에 아무 값도 쓰지 않아요.")
+        List {
+            Section {
+                HStack {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                    Text(ble.state)
                 }
+                Button {
+                    if ble.isScanning { ble.stopScan() } else { ble.startScan() }
+                } label: {
+                    Label(ble.isScanning ? "검색 멈추기" : "안경 검색 (15초)",
+                          systemImage: ble.isScanning ? "stop.circle" : "magnifyingglass")
+                }
+            } footer: {
+                Text("Genimiro 앱이 안경을 붙잡고 있으면 안 보일 수 있어요. Genimiro 앱을 완전히 종료하고 검색하세요. 이 화면은 안경에 아무 값도 쓰지 않아요.")
+            }
 
-                Section("검색된 기기 (안경 후보가 위로)") {
-                    if ble.devices.isEmpty {
-                        Text(ble.isScanning ? "찾는 중..." : "검색 버튼을 눌러 주세요")
-                            .foregroundColor(.secondary)
-                    }
-                    ForEach(ble.devices) { d in
-                        NavigationLink {
-                            DeviceDetailView(deviceID: d.id, title: d.name)
-                        } label: {
-                            DeviceRow(device: d)
-                        }
+            Section("검색된 기기 (안경 후보가 위로)") {
+                if ble.devices.isEmpty {
+                    Text(ble.isScanning ? "찾는 중..." : "검색 버튼을 눌러 주세요")
+                        .foregroundColor(.secondary)
+                }
+                ForEach(ble.devices) { d in
+                    NavigationLink {
+                        DeviceDetailView(deviceID: d.id, title: d.name)
+                    } label: {
+                        DeviceRow(device: d)
                     }
                 }
             }
-            .navigationTitle("안경 연결")
         }
+        .navigationTitle("안경 연결")
     }
 }
 
@@ -146,6 +144,14 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section {
+                    NavigationLink {
+                        GlassesView()
+                    } label: {
+                        Label("안경 연결 (검색·계열 판별)", systemImage: "eyeglasses")
+                    }
+                }
+
+                Section {
                     SecureField(settings.apiKey.isEmpty ? "API 키 붙여 넣기" : "저장됨 (바꾸려면 새로 입력)", text: $keyDraft)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -219,7 +225,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Text("M88 Brain v0.6 · 탭으로 일시정지·재개")
+                    Text("M88 Brain v0.8 · 길안내 추가")
                     Text("안경 촬영·음성 기능은 안경 계열을 확인한 뒤 추가돼요.")
                         .font(.caption).foregroundColor(.secondary)
                 }

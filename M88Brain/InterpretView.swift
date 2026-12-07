@@ -89,6 +89,8 @@ struct InterpretView: View {
                     Text("통역이 꺼져 있을 때: 화면이 켜진 상태에서 이어폰을 탭하면 시작해요(잠긴 화면에서는 iOS가 막아요). 통역이 켜져 있을 때: 탭하면 일시정지 ↔ 재개, 잠긴 화면에서도 돼요. 재개 '띠링↑', 일시정지 '띠링↓'. 완전히 끄려면 통역 멈추기 버튼을 누르세요. 이 스위치를 켜 두면 다른 음악 앱의 재생/일시정지는 이 앱이 받아요.")
                 }
 
+                CoachSection()
+
                 if !live.currentSource.isEmpty || !live.currentTarget.isEmpty {
                     Section("지금") {
                         if !live.currentSource.isEmpty {
@@ -122,6 +124,56 @@ struct InterpretView: View {
                 }
             }
             .navigationTitle("실시간 통역")
+        }
+    }
+}
+
+// MARK: - 대화 도우미 섹션 (통역 탭 안)
+
+struct CoachSection: View {
+    @EnvironmentObject var live: LiveTranslator
+    @EnvironmentObject var coach: ConversationCoach
+
+    var body: some View {
+        Section {
+            Toggle("대화가 멈추면 다음 말 추천", isOn: $coach.autoSuggest)
+            Toggle("추천 문장을 소리로 들려주기", isOn: $coach.speakSuggestion)
+            Button {
+                coach.suggest()
+            } label: {
+                HStack {
+                    Label("지금 다음 말 추천받기", systemImage: "text.bubble")
+                    if coach.busy { Spacer(); ProgressView() }
+                }
+            }
+            .disabled(coach.busy)
+            if let s = coach.last {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(s.sentence).font(.title3.bold())
+                    if !s.pronunciation.isEmpty {
+                        Text("발음: \(s.pronunciation)").foregroundColor(.accentColor)
+                    }
+                    if !s.meaning.isEmpty {
+                        Text("뜻: \(s.meaning)").font(.footnote).foregroundColor(.secondary)
+                    }
+                    if !s.tip.isEmpty {
+                        Text("💡 \(s.tip)").font(.footnote)
+                    }
+                    Button("다시 듣기") {
+                        live.speakAside(s.sentence, language: s.voice.isEmpty ? "en-US" : s.voice)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!live.isRunning)
+                }
+                .textSelection(.enabled)
+            }
+            if !coach.message.isEmpty {
+                Text(coach.message).font(.caption).foregroundColor(.secondary)
+            }
+        } header: {
+            Text("대화 도우미")
+        } footer: {
+            Text("대화가 4초쯤 멈추면 지금까지의 대화를 보고 다음에 할 말을 상대 언어로 추천해요. 잠금 화면 알림으로 문장·한글 발음·뜻이 오고, 켜 두면 원어민 발음으로 한 번 들려줘요. 알아 두면 좋은 팁이 있으면 함께 와요.")
         }
     }
 }

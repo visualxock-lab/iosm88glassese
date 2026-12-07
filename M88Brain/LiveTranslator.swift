@@ -424,6 +424,59 @@ final class LiveTranslator: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - 추천 문장 들려주기 (통역과 같은 스피커로, 오디오 세션을 건드리지 않음)
+
+    private let asideSynth = AVSpeechSynthesizer()
+    private var asideConverter: AVAudioConverter?
+    private var asideFormat: AVAudioFormat?
+
+    func speakAside(_ text: String, language: String) {
+        guard isRunning else { return }
+        let u = AVSpeechUtterance(string: text)
+        u.voice = AVSpeechSynthesisVoice(language: language) ?? AVSpeechSynthesisVoice(language: "ko-KR")
+        u.rate = AVSpeechUtteranceDefaultSpeechRate * 0.9
+        asideSynth.write(u) { [weak self] buffer in
+            guard let self = self, let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 else { return }
+            DispatchQueue.main.async { self.scheduleAside(pcm) }
+        }
+    }
+
+    private func scheduleAside(_ pcm: AVAudioPCMBuffer) {
+        if asideFormat != pcm.format {
+            asideFormat = pcm.format
+            asideConverter = AVAudioConverter(from: pcm.format, to: playFormat)
+        }
+        guard let conv = asideConverter else { return }
+        let cap = AVAudioFrameCount(Double(pcm.frameLength) * playFormat.sampleRate / pcm.format.sampleRate + 64)
+        guard let out = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: cap) else { return }
+        var fed = false
+        var err: NSError?
+        conv.convert(to: out, error: &err) { _, inputStatus in
+            if fed {
+                inputStatus.pointee = .noDataNow
+                return nil
+            }
+            fed = true
+            inputStatus.pointee = .haveData
+            return pcm
+        }
+        if err == nil && out.frameLength > 0 {
+            player.scheduleBuffer(out, completionHandler: nil)
+        }
+    }
+
+    /// 최근 대화 (오래된 것부터, 진행 중인 것 포함)
+    func recentTranscript(maxLines: Int = 14) -> String {
+        var lines: [String] = []
+        for l in history.prefix(maxLines).reversed() {
+            if !l.source.isEmpty { lines.append("원문: \(l.source)") }
+            if !l.target.isEmpty { lines.append("번역: \(l.target)") }
+        }
+        if !currentSource.isEmpty { lines.append("원문: \(currentSource)") }
+        if !currentTarget.isEmpty { lines.append("번역: \(currentTarget)") }
+        return lines.joined(separator: "\n")
+    }
+
     // MARK: - 일시정지 / 재개 (마이크는 켜 둔 채 Gemini 연결만 끊음 → 잠긴 화면에서도 재개 가능)
 
     func pause() {

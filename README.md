@@ -1,4 +1,4 @@
-# M88 Brain (iOS) v0.5
+# M88 Brain (iOS) v0.8
 
 M88 스마트 안경에 Gemini를 연결하기 위한 아이폰 앱의 기본판입니다.
 

@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.6.0"
-    CURRENT_PROJECT_VERSION: "13"
+    MARKETING_VERSION: "0.8.0"
+    CURRENT_PROJECT_VERSION: "15"
 targets:
   M88Brain:
     type: application
@@ -29,6 +29,7 @@ targets:
           - UIInterfaceOrientationPortrait
         NSBluetoothAlwaysUsageDescription: 스마트 안경(M88)에 블루투스로 연결하려면 필요합니다.
         NSCameraUsageDescription: 메뉴판·표지판 사진을 찍어 번역하려면 카메라가 필요합니다.
+        NSSpeechRecognitionUsageDescription: 말로 목적지를 말하면 글자로 바꾸려고 음성 인식을 씁니다.
         NSMicrophoneUsageDescription: 상대방 말이나 영상 소리를 실시간으로 번역하려면 마이크가 필요합니다.
         UIBackgroundModes:
           - bluetooth-central
