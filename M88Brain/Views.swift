@@ -275,6 +275,19 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    TextField("실시간 통역 모델 ID", text: $settings.liveModel)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("기본값으로 (\(LiveTranslator.defaultModel))") {
+                        settings.liveModel = LiveTranslator.defaultModel
+                    }
+                } header: {
+                    Text("실시간 통역 모델")
+                } footer: {
+                    Text("연결이 안 되면 자동으로 \(LiveTranslator.fallbackModel)로 바꿔 시도해요.")
+                }
+
+                Section {
                     TextEditor(text: $settings.photoPrompt)
                         .frame(minHeight: 110)
                     Button("기본값으로") { settings.photoPrompt = AppSettings.defaultPhotoPrompt }
@@ -289,7 +302,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Text("M88 Brain v0.1 · 계열 공통 기본판")
+                    Text("M88 Brain v0.2 · 실시간 통역 추가")
                     Text("안경 촬영·음성 기능은 안경 계열을 확인한 뒤 추가돼요.")
                         .font(.caption).foregroundColor(.secondary)
                 }

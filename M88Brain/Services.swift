@@ -55,6 +55,7 @@ final class AppSettings: ObservableObject {
     @Published var model: String { didSet { UserDefaults.standard.set(model, forKey: "model") } }
     @Published var photoPrompt: String { didSet { UserDefaults.standard.set(photoPrompt, forKey: "photoPrompt") } }
     @Published var speechRate: Double { didSet { UserDefaults.standard.set(speechRate, forKey: "speechRate") } }
+    @Published var liveModel: String { didSet { UserDefaults.standard.set(liveModel, forKey: "liveModel") } }
 
     init() {
         apiKey = KeychainStore.load()
@@ -62,6 +63,7 @@ final class AppSettings: ObservableObject {
         photoPrompt = UserDefaults.standard.string(forKey: "photoPrompt") ?? AppSettings.defaultPhotoPrompt
         let rate = UserDefaults.standard.double(forKey: "speechRate")
         speechRate = rate > 0 ? rate : 0.5
+        liveModel = UserDefaults.standard.string(forKey: "liveModel") ?? LiveTranslator.defaultModel
     }
 
     func saveKey(_ key: String) {

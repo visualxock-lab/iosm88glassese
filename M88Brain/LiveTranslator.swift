@@ -1,0 +1,474 @@
+import Foundation
+import AVFoundation
+
+/// 아이폰(또는 안경) 마이크 소리를 Gemini Live Translate에 실시간으로 보내고,
+/// 번역된 음성을 블루투스로 연결된 안경(또는 폰 스피커)으로 재생합니다.
+///
+/// 메시지 형식은 공식 google-genai SDK가 보내는 것과 같습니다.
+///   setup: { model, generationConfig: { responseModalities, translationConfig }, input/outputAudioTranscription }
+///   realtime_input: { audio: { data(base64 16kHz PCM), mime_type } }
+final class LiveTranslator: NSObject, ObservableObject {
+    struct Line: Identifiable {
+        let id = UUID()
+        let source: String
+        let target: String
+    }
+
+    struct Language: Hashable {
+        let name: String
+        let code: String
+    }
+
+    enum MicSource: String, CaseIterable, Identifiable {
+        case phone = "아이폰 마이크"
+        case glasses = "안경 마이크"
+        var id: String { rawValue }
+    }
+
+    enum LiveError: LocalizedError {
+        case message(String)
+        var errorDescription: String? {
+            switch self {
+            case .message(let m): return m
+            }
+        }
+    }
+
+    static let defaultModel = "gemini-4-live-translate"
+    static let fallbackModel = "gemini-3.5-live-translate-preview"
+    static let endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    static let languages: [Language] = [
+        Language(name: "한국어", code: "ko"),
+        Language(name: "일본어", code: "ja"),
+        Language(name: "영어", code: "en"),
+        Language(name: "중국어(간체)", code: "zh-Hans"),
+    ]
+
+    @Published var isRunning = false
+    @Published var status = "대기 중"
+    @Published var level: Double = 0
+    @Published var currentSource = ""
+    @Published var currentTarget = ""
+    @Published var history: [Line] = []
+
+    // 오디오
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
+    private let sendFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+    private var converter: AVAudioConverter?
+    private var playerAttached = false
+    private var lastAudioStart = Date.distantPast
+
+    // 전송 (q에서만 만짐)
+    private let q = DispatchQueue(label: "kr.m88.live")
+    private var pending = Data()
+    private var ready = false
+    private var qTask: URLSessionWebSocketTask?
+    private var sendTimer: DispatchSourceTimer?
+
+    // 연결 (메인에서만 만짐)
+    private var session: URLSession?
+    private var task: URLSessionWebSocketTask?
+    private var generation = 0
+    private var failures = 0
+    private var userStopped = true
+    private var apiKey = ""
+    private var model = ""
+    private var lang = "ko"
+    private var mic: MicSource = .phone
+    private var toSpeaker = false
+
+    override init() {
+        super.init()
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(onInterruption(_:)),
+                       name: AVAudioSession.interruptionNotification, object: nil)
+        nc.addObserver(self, selector: #selector(onEngineConfigChange(_:)),
+                       name: .AVAudioEngineConfigurationChange, object: engine)
+    }
+
+    // MARK: - 시작 / 중지
+
+    func start(apiKey: String, model: String, lang: String, mic: MicSource, toSpeaker: Bool) {
+        guard !isRunning else { return }
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            status = "설정 탭에서 Gemini API 키를 먼저 저장하세요."
+            return
+        }
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.apiKey = key
+        self.model = m.isEmpty ? LiveTranslator.defaultModel : m
+        self.lang = lang
+        self.mic = mic
+        self.toSpeaker = toSpeaker
+
+        AVAudioSession.sharedInstance().requestRecordPermission { granted in
+            DispatchQueue.main.async {
+                guard granted else {
+                    self.status = "마이크 권한이 필요해요. 설정 > M88 Brain에서 마이크를 허용해 주세요."
+                    return
+                }
+                self.begin()
+            }
+        }
+    }
+
+    func stop() {
+        userStopped = true
+        generation += 1
+        q.async {
+            self.ready = false
+            self.sendTimer?.cancel()
+            self.sendTimer = nil
+            self.pending.removeAll()
+            self.qTask = nil
+        }
+        task?.cancel(with: .normalClosure, reason: nil)
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
+        stopAudio()
+        flush()
+        isRunning = false
+        level = 0
+        status = "중지했어요"
+    }
+
+    private func begin() {
+        do {
+            try configureSession()
+            try startAudio()
+        } catch {
+            stopAudio()
+            status = "오디오를 시작하지 못했어요: \(error.localizedDescription)"
+            return
+        }
+        userStopped = false
+        failures = 0
+        isRunning = true
+        connect()
+    }
+
+    private func fail(_ message: String) {
+        stop()
+        status = message
+    }
+
+    // MARK: - 오디오
+
+    private func configureSession() throws {
+        let s = AVAudioSession.sharedInstance()
+        var opts: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
+        switch mic {
+        case .phone:
+            opts.insert(.allowBluetoothA2DP)   // 소리는 안경(A2DP)으로, 입력은 아이폰 마이크
+        case .glasses:
+            opts.insert(.allowBluetooth)       // 안경 마이크·스피커를 통화 모드(HFP)로
+        }
+        try s.setCategory(.playAndRecord, mode: .default, options: opts)
+        try s.setActive(true)
+        if mic == .phone, let builtIn = s.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            try? s.setPreferredInput(builtIn)
+        }
+        try? s.overrideOutputAudioPort(toSpeaker ? .speaker : .none)
+    }
+
+    private func startAudio() throws {
+        let input = engine.inputNode
+        let inFormat = input.outputFormat(forBus: 0)
+        guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {
+            throw LiveError.message("마이크를 찾지 못했어요")
+        }
+        guard let conv = AVAudioConverter(from: inFormat, to: sendFormat) else {
+            throw LiveError.message("소리 변환기를 만들지 못했어요")
+        }
+        converter = conv
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 2048, format: inFormat) { [weak self] buffer, _ in
+            self?.handleMic(buffer)
+        }
+        if !playerAttached {
+            engine.attach(player)
+            playerAttached = true
+        }
+        engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+        engine.prepare()
+        try engine.start()
+        player.play()
+        lastAudioStart = Date()
+    }
+
+    private func stopAudio() {
+        engine.inputNode.removeTap(onBus: 0)
+        player.stop()
+        engine.stop()
+        let s = AVAudioSession.sharedInstance()
+        try? s.overrideOutputAudioPort(.none)
+        try? s.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    /// 오디오 스레드에서 호출됨
+    private func handleMic(_ buffer: AVAudioPCMBuffer) {
+        let n = Int(buffer.frameLength)
+        if n > 0, let ch = buffer.floatChannelData?[0] {
+            var sum: Float = 0
+            for i in 0..<n { sum += ch[i] * ch[i] }
+            let lv = Double(min(1, sqrt(sum / Float(n)) * 8))
+            DispatchQueue.main.async { self.level = max(lv, self.level * 0.8) }
+        }
+
+        guard let conv = converter else { return }
+        let ratio = sendFormat.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64)
+        guard let out = AVAudioPCMBuffer(pcmFormat: sendFormat, frameCapacity: capacity) else { return }
+        var fed = false
+        var err: NSError?
+        conv.convert(to: out, error: &err) { _, inputStatus in
+            if fed {
+                inputStatus.pointee = .noDataNow
+                return nil
+            }
+            fed = true
+            inputStatus.pointee = .haveData
+            return buffer
+        }
+        guard err == nil, out.frameLength > 0, let p = out.int16ChannelData?[0] else { return }
+        let data = Data(bytes: p, count: Int(out.frameLength) * 2)
+        q.async {
+            guard self.ready else { return }
+            self.pending.append(data)
+            let limit = 16000 * 2 * 2  // 밀려 있으면 최근 2초만
+            if self.pending.count > limit {
+                self.pending.removeFirst(self.pending.count - limit)
+            }
+        }
+    }
+
+    /// 24kHz 16bit PCM 재생
+    private func play(_ pcm: Data) {
+        let n = pcm.count / 2
+        guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(n)),
+              let dst = buf.floatChannelData?[0] else { return }
+        buf.frameLength = AVAudioFrameCount(n)
+        pcm.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            for i in 0..<n {
+                let lo = UInt16(raw[2 * i])
+                let hi = UInt16(raw[2 * i + 1])
+                dst[i] = Float(Int16(bitPattern: lo | (hi << 8))) / 32768.0
+            }
+        }
+        player.scheduleBuffer(buf, completionHandler: nil)
+    }
+
+    @objc private func onInterruption(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw), type == .began else { return }
+        DispatchQueue.main.async {
+            guard self.isRunning else { return }
+            self.stop()
+            self.status = "전화 등으로 통역이 멈췄어요. 다시 시작해 주세요."
+        }
+    }
+
+    /// 블루투스 연결·해제 등으로 오디오 장치가 바뀌면 다시 켭니다
+    @objc private func onEngineConfigChange(_ note: Notification) {
+        DispatchQueue.main.async {
+            // 방금 켠 직후에 오는 알림은 무시 (재시작이 반복되지 않게)
+            guard self.isRunning, Date().timeIntervalSince(self.lastAudioStart) > 1.0 else { return }
+            self.engine.inputNode.removeTap(onBus: 0)
+            self.player.stop()
+            self.engine.stop()
+            do {
+                try self.configureSession()
+                try self.startAudio()
+            } catch {
+                self.fail("오디오 장치가 바뀌어 통역을 멈췄어요: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Gemini Live 연결
+
+    private func connect() {
+        generation += 1
+        let gen = generation
+        status = "연결 중... (\(model))"
+
+        task?.cancel(with: .normalClosure, reason: nil)
+        session?.invalidateAndCancel()
+        let s = URLSession(configuration: .default)
+        session = s
+        guard let url = URL(string: LiveTranslator.endpoint) else { return }
+        var req = URLRequest(url: url)
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        let t = s.webSocketTask(with: req)
+        t.maximumMessageSize = 16 * 1024 * 1024
+        task = t
+        q.async {
+            self.ready = false
+            self.pending.removeAll()
+            self.qTask = t
+        }
+        t.resume()
+
+        let translation: [String: Any] = ["targetLanguageCode": lang, "echoTargetLanguage": false]
+        let generationConfig: [String: Any] = ["responseModalities": ["AUDIO"], "translationConfig": translation]
+        let empty: [String: Any] = [:]
+        let setupBody: [String: Any] = [
+            "model": "models/\(model)",
+            "generationConfig": generationConfig,
+            "inputAudioTranscription": empty,
+            "outputAudioTranscription": empty,
+        ]
+        LiveTranslator.sendJSON(["setup": setupBody], on: t)
+        receive(on: t, gen: gen)
+    }
+
+    private static func sendJSON(_ obj: [String: Any], on t: URLSessionWebSocketTask) {
+        guard let d = try? JSONSerialization.data(withJSONObject: obj),
+              let s = String(data: d, encoding: .utf8) else { return }
+        t.send(.string(s)) { _ in }
+    }
+
+    private func receive(on t: URLSessionWebSocketTask, gen: Int) {
+        t.receive { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .failure(let error):
+                var reason = error.localizedDescription
+                if let r = t.closeReason, let text = String(data: r, encoding: .utf8), !text.isEmpty {
+                    reason = "\(t.closeCode.rawValue) \(text)"
+                }
+                DispatchQueue.main.async { self.connectionLost(gen: gen, reason: reason) }
+            case .success(let message):
+                var data: Data?
+                switch message {
+                case .data(let d): data = d
+                case .string(let s): data = s.data(using: .utf8)
+                @unknown default: data = nil
+                }
+                if let d = data, let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                    self.handle(obj, gen: gen)
+                }
+                self.receive(on: t, gen: gen)
+            }
+        }
+    }
+
+    /// URLSession 스레드에서 호출됨
+    private func handle(_ obj: [String: Any], gen: Int) {
+        if obj["setupComplete"] != nil {
+            q.async {
+                self.ready = true
+                self.pending.removeAll()
+                self.startSendTimer()
+            }
+            DispatchQueue.main.async {
+                guard gen == self.generation else { return }
+                self.failures = 0
+                self.status = "통역 중 · \(self.model)"
+            }
+            return
+        }
+        if obj["goAway"] != nil {
+            DispatchQueue.main.async {
+                guard gen == self.generation else { return }
+                self.status = "서버가 곧 연결을 끊어요. 자동으로 다시 연결합니다..."
+            }
+        }
+        guard let sc = obj["serverContent"] as? [String: Any] else { return }
+
+        if let parts = (sc["modelTurn"] as? [String: Any])?["parts"] as? [[String: Any]] {
+            for part in parts {
+                if let inline = part["inlineData"] as? [String: Any],
+                   let b64 = inline["data"] as? String,
+                   let pcm = Data(base64Encoded: b64) {
+                    play(pcm)
+                }
+            }
+        }
+
+        let inText = (sc["inputTranscription"] as? [String: Any])?["text"] as? String
+        let outText = (sc["outputTranscription"] as? [String: Any])?["text"] as? String
+        let turnDone = (sc["turnComplete"] as? Bool) == true
+        if inText == nil && outText == nil && !turnDone { return }
+
+        DispatchQueue.main.async {
+            guard gen == self.generation else { return }
+            if let t = inText, !t.isEmpty { self.currentSource += t }
+            if let t = outText, !t.isEmpty {
+                self.currentTarget += t
+                let s = self.currentTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+                if s.count > 300 || (s.count > 50 && ".?!。？！".contains(s.last ?? " ")) {
+                    self.flush()
+                }
+            }
+            if turnDone { self.flush() }
+        }
+    }
+
+    /// q에서 호출
+    private func startSendTimer() {
+        sendTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: q)
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        timer.setEventHandler { [weak self] in self?.sendPending() }
+        sendTimer = timer
+        timer.resume()
+    }
+
+    /// q에서 호출: 100ms마다 모인 소리를 보냄
+    private func sendPending() {
+        guard ready, !pending.isEmpty, let t = qTask else { return }
+        let chunk = pending
+        pending.removeAll(keepingCapacity: true)
+        let audio: [String: Any] = ["data": chunk.base64EncodedString(), "mime_type": "audio/pcm;rate=16000"]
+        let realtime: [String: Any] = ["audio": audio]
+        LiveTranslator.sendJSON(["realtime_input": realtime], on: t)
+    }
+
+    private func connectionLost(gen: Int, reason: String) {
+        guard gen == generation, !userStopped else { return }
+        q.async {
+            self.ready = false
+            self.sendTimer?.cancel()
+            self.sendTimer = nil
+        }
+        let low = reason.lowercased()
+        if low.contains("api key") || low.contains("api_key") || low.contains("permission") || low.contains("unauthenticated") {
+            fail("API 키 문제로 연결하지 못했어요.\n\(reason.prefix(200))")
+            return
+        }
+        if model == LiveTranslator.defaultModel &&
+            (low.contains("not found") || low.contains("not supported") || low.contains("unknown model")) {
+            model = LiveTranslator.fallbackModel
+            status = "모델을 바꿔 다시 연결해요 (\(model))"
+            connect()
+            return
+        }
+        failures += 1
+        if failures >= 5 {
+            fail("연결이 계속 끊겨요.\n\(reason.prefix(200))")
+            return
+        }
+        status = "연결이 끊겨 다시 연결해요... (\(failures)/5)"
+        let delay = Double(min(2 * failures, 8))
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, !self.userStopped, gen == self.generation else { return }
+            self.connect()
+        }
+    }
+
+    private func flush() {
+        let s = currentSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = currentTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.isEmpty || !t.isEmpty {
+            history.insert(Line(source: s, target: t), at: 0)
+            if history.count > 100 { history.removeLast() }
+        }
+        currentSource = ""
+        currentTarget = ""
+    }
+}
