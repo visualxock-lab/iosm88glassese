@@ -54,6 +54,14 @@ struct InterpretView: View {
                     }
                     .foregroundColor(live.isRunning ? .red : .accentColor)
 
+                    if live.isRunning {
+                        Button {
+                            if live.isPaused { live.resume() } else { live.pause() }
+                        } label: {
+                            Label(live.isPaused ? "재개" : "일시정지",
+                                  systemImage: live.isPaused ? "play.circle" : "pause.circle")
+                        }
+                    }
                     Text(live.status)
                         .font(.footnote)
                         .foregroundColor(.secondary)
@@ -78,7 +86,7 @@ struct InterpretView: View {
                         Text(tap.lastEvent).font(.caption).foregroundColor(.secondary)
                     }
                 } footer: {
-                    Text("이어폰의 재생/일시정지 동작(보통 두 번 탭)으로 통역을 시작하고 멈춰요. 시작하면 '띠링↑', 멈추면 '띠링↓' 소리가 나요. 켜 두면 대기 중에도 무음을 재생해서, 그동안 다른 음악 앱의 재생/일시정지는 이 앱이 받아요.")
+                    Text("통역이 꺼져 있을 때: 화면이 켜진 상태에서 이어폰을 탭하면 시작해요(잠긴 화면에서는 iOS가 막아요). 통역이 켜져 있을 때: 탭하면 일시정지 ↔ 재개, 잠긴 화면에서도 돼요. 재개 '띠링↑', 일시정지 '띠링↓'. 완전히 끄려면 통역 멈추기 버튼을 누르세요. 이 스위치를 켜 두면 다른 음악 앱의 재생/일시정지는 이 앱이 받아요.")
                 }
 
                 if !live.currentSource.isEmpty || !live.currentTarget.isEmpty {

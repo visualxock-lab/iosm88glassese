@@ -148,6 +148,13 @@ final class TapControl: ObservableObject {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         lastEvent = "\(f.string(from: Date())) 탭 신호 받음"
+        // 통역이 켜져 있으면: 일시정지 ↔ 재개 (마이크를 새로 켜지 않아서 잠긴 화면에서도 됨)
+        if let live = live, live.isRunning {
+            if live.isPaused { live.resume() } else { live.pause() }
+            lastEvent = "\(f.string(from: Date())) " + (live.isPaused ? "일시정지" : "재개")
+            updateNowPlaying()
+            return
+        }
         let wasRunning = live?.isRunning ?? false
         stopStandby()
         onToggle?()
@@ -155,7 +162,7 @@ final class TapControl: ObservableObject {
             // 시작했는데 2.5초 뒤에도 안 켜져 있으면 실패: 경고음 + 이유 기록
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
                 guard let live = self.live, !live.isRunning else { return }
-                self.lastEvent = "\(f.string(from: Date())) 시작 실패: \(live.status)"
+                self.lastEvent = "\(f.string(from: Date())) 시작 실패 (잠긴 화면에서는 처음 시작이 안 돼요. 화면을 켜고 시작한 뒤 잠그면 탭으로 일시정지·재개할 수 있어요): \(live.status)"
                 self.pendingCue = AudioCue.error
                 self.restartStandby()
             }
@@ -207,7 +214,8 @@ final class TapControl: ObservableObject {
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: "M88 통역",
-            MPMediaItemPropertyArtist: isLiveRunning ? "통역 중 · 탭하면 멈춤" : "대기 중 · 탭하면 시작",
+            MPMediaItemPropertyArtist: !isLiveRunning ? "대기 중 · 화면 켜고 탭하면 시작"
+                : ((live?.isPaused ?? false) ? "일시정지 · 탭하면 재개" : "통역 중 · 탭하면 일시정지"),
             MPNowPlayingInfoPropertyPlaybackRate: 1.0,
         ]
     }

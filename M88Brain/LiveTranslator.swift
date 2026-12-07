@@ -59,6 +59,7 @@ final class LiveTranslator: NSObject, ObservableObject {
     @Published var currentTarget = ""
     @Published var history: [Line] = []
     @Published var stats = ""
+    @Published var isPaused = false
 
     // 오디오
     private var engine = AVAudioEngine()
@@ -192,6 +193,7 @@ final class LiveTranslator: NSObject, ObservableObject {
         stopAudio()
         flush()
         isRunning = false
+        isPaused = false
         level = 0
         status = "중지했어요"
     }
@@ -208,6 +210,7 @@ final class LiveTranslator: NSObject, ObservableObject {
         userStopped = false
         failures = 0
         audioRetries = 0
+        isPaused = false
         restartTimes = []
         restartTotal = 0
         restartPending = false
@@ -421,6 +424,38 @@ final class LiveTranslator: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - 일시정지 / 재개 (마이크는 켜 둔 채 Gemini 연결만 끊음 → 잠긴 화면에서도 재개 가능)
+
+    func pause() {
+        guard isRunning, !isPaused else { return }
+        isPaused = true
+        generation += 1
+        q.async {
+            self.ready = false
+            self.sendTimer?.cancel()
+            self.sendTimer = nil
+            self.pending.removeAll()
+            self.qTask = nil
+        }
+        task?.cancel(with: .normalClosure, reason: nil)
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
+        player.stop()
+        player.play()
+        player.scheduleBuffer(AudioCue.stop, completionHandler: nil)
+        flush()
+        stats = ""
+        status = "일시정지 · 이어폰 탭이나 재개 버튼으로 다시 시작"
+    }
+
+    func resume() {
+        guard isRunning, isPaused else { return }
+        isPaused = false
+        failures = 0
+        connect()
+    }
+
     // MARK: - Gemini Live 연결
 
     private func connect() {
@@ -598,7 +633,7 @@ final class LiveTranslator: NSObject, ObservableObject {
     }
 
     private func connectionLost(gen: Int, reason: String) {
-        guard gen == generation, !userStopped else { return }
+        guard gen == generation, !userStopped, !isPaused else { return }
         q.async {
             self.ready = false
             self.sendTimer?.cancel()
