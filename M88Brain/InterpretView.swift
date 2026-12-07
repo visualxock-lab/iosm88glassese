@@ -56,6 +56,11 @@ struct InterpretView: View {
                     Text(live.status)
                         .font(.footnote)
                         .foregroundColor(.secondary)
+                    if !live.stats.isEmpty {
+                        Text(live.stats)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                     if live.isRunning {
                         HStack {
                             Text("입력").font(.caption).foregroundColor(.secondary)

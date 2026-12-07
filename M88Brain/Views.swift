@@ -302,7 +302,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Text("M88 Brain v0.2 · 실시간 통역 추가")
+                    Text("M88 Brain v0.2.1 · 통역 재시작 수정")
                     Text("안경 촬영·음성 기능은 안경 계열을 확인한 뒤 추가돼요.")
                         .font(.caption).foregroundColor(.secondary)
                 }

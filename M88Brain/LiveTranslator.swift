@@ -50,14 +50,14 @@ final class LiveTranslator: NSObject, ObservableObject {
     @Published var currentSource = ""
     @Published var currentTarget = ""
     @Published var history: [Line] = []
+    @Published var stats = ""
 
     // 오디오
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private var engine = AVAudioEngine()
+    private var player = AVAudioPlayerNode()
     private let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
     private let sendFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
     private var converter: AVAudioConverter?
-    private var playerAttached = false
     private var lastAudioStart = Date.distantPast
 
     // 전송 (q에서만 만짐)
@@ -66,6 +66,10 @@ final class LiveTranslator: NSObject, ObservableObject {
     private var ready = false
     private var qTask: URLSessionWebSocketTask?
     private var sendTimer: DispatchSourceTimer?
+    private var sentBytes = 0
+    private var receivedBytes = 0
+    private var lastMicData = Date.distantPast
+    private var ticks = 0
 
     // 연결 (메인에서만 만짐)
     private var session: URLSession?
@@ -85,7 +89,7 @@ final class LiveTranslator: NSObject, ObservableObject {
         nc.addObserver(self, selector: #selector(onInterruption(_:)),
                        name: AVAudioSession.interruptionNotification, object: nil)
         nc.addObserver(self, selector: #selector(onEngineConfigChange(_:)),
-                       name: .AVAudioEngineConfigurationChange, object: engine)
+                       name: .AVAudioEngineConfigurationChange, object: nil)
     }
 
     // MARK: - 시작 / 중지
@@ -125,6 +129,7 @@ final class LiveTranslator: NSObject, ObservableObject {
             self.pending.removeAll()
             self.qTask = nil
         }
+        stats = ""
         task?.cancel(with: .normalClosure, reason: nil)
         task = nil
         session?.invalidateAndCancel()
@@ -148,6 +153,11 @@ final class LiveTranslator: NSObject, ObservableObject {
         userStopped = false
         failures = 0
         isRunning = true
+        q.async {
+            self.sentBytes = 0
+            self.receivedBytes = 0
+            self.ticks = 0
+        }
         connect()
     }
 
@@ -176,6 +186,10 @@ final class LiveTranslator: NSObject, ObservableObject {
     }
 
     private func startAudio() throws {
+        // 멈췄다 다시 켤 때 이전 엔진을 재사용하면 마이크 소리가 안 들어올 수 있어서 매번 새로 만듦
+        engine = AVAudioEngine()
+        player = AVAudioPlayerNode()
+        engine.attach(player)
         let input = engine.inputNode
         let inFormat = input.outputFormat(forBus: 0)
         guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {
@@ -189,10 +203,6 @@ final class LiveTranslator: NSObject, ObservableObject {
         input.installTap(onBus: 0, bufferSize: 2048, format: inFormat) { [weak self] buffer, _ in
             self?.handleMic(buffer)
         }
-        if !playerAttached {
-            engine.attach(player)
-            playerAttached = true
-        }
         engine.connect(player, to: engine.mainMixerNode, format: playFormat)
         engine.prepare()
         try engine.start()
@@ -201,9 +211,7 @@ final class LiveTranslator: NSObject, ObservableObject {
     }
 
     private func stopAudio() {
-        engine.inputNode.removeTap(onBus: 0)
-        player.stop()
-        engine.stop()
+        teardownEngine()
         let s = AVAudioSession.sharedInstance()
         try? s.overrideOutputAudioPort(.none)
         try? s.setActive(false, options: .notifyOthersOnDeactivation)
@@ -237,6 +245,7 @@ final class LiveTranslator: NSObject, ObservableObject {
         guard err == nil, out.frameLength > 0, let p = out.int16ChannelData?[0] else { return }
         let data = Data(bytes: p, count: Int(out.frameLength) * 2)
         q.async {
+            self.lastMicData = Date()
             guard self.ready else { return }
             self.pending.append(data)
             let limit = 16000 * 2 * 2  // 밀려 있으면 최근 2초만
@@ -260,6 +269,14 @@ final class LiveTranslator: NSObject, ObservableObject {
             }
         }
         player.scheduleBuffer(buf, completionHandler: nil)
+        q.async { self.receivedBytes += pcm.count }
+    }
+
+    private func teardownEngine() {
+        engine.inputNode.removeTap(onBus: 0)
+        player.stop()
+        engine.stop()
+        engine.reset()
     }
 
     @objc private func onInterruption(_ note: Notification) {
@@ -274,12 +291,12 @@ final class LiveTranslator: NSObject, ObservableObject {
 
     /// 블루투스 연결·해제 등으로 오디오 장치가 바뀌면 다시 켭니다
     @objc private func onEngineConfigChange(_ note: Notification) {
+        guard let changed = note.object as? AVAudioEngine else { return }
         DispatchQueue.main.async {
+            guard changed === self.engine else { return }
             // 방금 켠 직후에 오는 알림은 무시 (재시작이 반복되지 않게)
             guard self.isRunning, Date().timeIntervalSince(self.lastAudioStart) > 1.0 else { return }
-            self.engine.inputNode.removeTap(onBus: 0)
-            self.player.stop()
-            self.engine.stop()
+            self.teardownEngine()
             do {
                 try self.configureSession()
                 try self.startAudio()
@@ -421,9 +438,21 @@ final class LiveTranslator: NSObject, ObservableObject {
 
     /// q에서 호출: 100ms마다 모인 소리를 보냄
     private func sendPending() {
+        ticks += 1
+        if ticks % 10 == 0 {  // 1초마다 화면 표시 갱신
+            let sent = Double(sentBytes) / 32000.0       // 16kHz·16bit
+            let recv = Double(receivedBytes) / 48000.0   // 24kHz·16bit
+            let micSilent = Date().timeIntervalSince(lastMicData) > 3
+            let text = String(format: "보낸 소리 %.0f초 · 받은 번역 %.0f초", sent, recv)
+                + (micSilent ? " · ⚠️ 마이크 소리가 안 들어와요" : "")
+            DispatchQueue.main.async {
+                if self.isRunning { self.stats = text }
+            }
+        }
         guard ready, !pending.isEmpty, let t = qTask else { return }
         let chunk = pending
         pending.removeAll(keepingCapacity: true)
+        sentBytes += chunk.count
         let audio: [String: Any] = ["data": chunk.base64EncodedString(), "mime_type": "audio/pcm;rate=16000"]
         let realtime: [String: Any] = ["audio": audio]
         LiveTranslator.sendJSON(["realtime_input": realtime], on: t)
