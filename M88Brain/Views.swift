@@ -135,105 +135,6 @@ struct DeviceDetailView: View {
     }
 }
 
-// MARK: - Gemini 탭: 질문 · 사진 번역 · 음성 출력 시험
-
-struct GeminiTestView: View {
-    @EnvironmentObject var settings: AppSettings
-    @EnvironmentObject var speaker: Speaker
-
-    @State private var question = ""
-    @State private var photoItem: PhotosPickerItem?
-    @State private var photoData: Data?
-    @State private var answer = ""
-    @State private var busy = false
-    @State private var route = Speaker.currentRoute
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Text("소리 출력: \(route)")
-                    Button("음성 출력 시험") {
-                        speaker.speak("안녕하세요. 이 소리가 안경에서 들리면 성공이에요.", rate: settings.speechRate)
-                        route = Speaker.currentRoute
-                    }
-                } footer: {
-                    Text("안경을 아이폰에 블루투스로 연결해 두면 답변이 안경 스피커로 나와요.")
-                }
-
-                Section("질문하기") {
-                    TextField("예: 도쿄에서 '계산해 주세요'는 일본어로 뭐야?", text: $question, axis: .vertical)
-                        .lineLimit(1...4)
-                    Button("물어보기") {
-                        run(prompt: question + "\n\n" + AppSettings.speechRule, jpeg: nil)
-                    }
-                    .disabled(busy || question.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-
-                Section("사진 번역") {
-                    PhotosPicker(selection: $photoItem, matching: .images) {
-                        Label(photoData == nil ? "사진 고르기" : "다른 사진 고르기", systemImage: "photo")
-                    }
-                    if let data = photoData, let img = UIImage(data: data) {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxHeight: 220)
-                    }
-                    Button("번역하기") {
-                        guard let data = photoData else { return }
-                        run(prompt: settings.photoPrompt + "\n\n" + AppSettings.speechRule, jpeg: data)
-                    }
-                    .disabled(busy || photoData == nil)
-                }
-
-                Section("답변") {
-                    if busy {
-                        HStack { ProgressView(); Text("Gemini가 생각하는 중...") }
-                    }
-                    if !answer.isEmpty {
-                        Text(answer).textSelection(.enabled)
-                        HStack {
-                            Button("다시 읽기") { speaker.speak(answer, rate: settings.speechRate) }
-                            Spacer()
-                            Button("멈추기") { speaker.stop() }
-                                .disabled(!speaker.isSpeaking)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-            }
-            .navigationTitle("Gemini 시험")
-            .onChange(of: photoItem) { newItem in
-                Task {
-                    guard let newItem = newItem,
-                          let raw = try? await newItem.loadTransferable(type: Data.self) else { return }
-                    photoData = ImageTools.jpegForUpload(raw)
-                }
-            }
-            .onAppear { route = Speaker.currentRoute }
-        }
-    }
-
-    private func run(prompt: String, jpeg: Data?) {
-        busy = true
-        answer = ""
-        let key = settings.apiKey
-        let model = settings.model
-        Task {
-            do {
-                let text = try await GeminiClient.generate(apiKey: key, model: model, prompt: prompt, jpeg: jpeg)
-                answer = text
-                speaker.speak(text, rate: settings.speechRate)
-            } catch {
-                answer = "오류: \(error.localizedDescription)"
-            }
-            busy = false
-            route = Speaker.currentRoute
-        }
-    }
-}
-
 // MARK: - 설정 탭
 
 struct SettingsView: View {
@@ -288,6 +189,22 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    TextField("카메라 라이브 모델 ID", text: $settings.cameraModel)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("기본값으로 (\(LiveTranslator.assistantDefaultModel))") {
+                        settings.cameraModel = LiveTranslator.assistantDefaultModel
+                    }
+                    TextEditor(text: $settings.cameraInstruction)
+                        .frame(minHeight: 110)
+                    Button("지시문 기본값으로") { settings.cameraInstruction = LiveTranslator.defaultAssistantInstruction }
+                } header: {
+                    Text("카메라 라이브")
+                } footer: {
+                    Text("모델 연결이 안 되면 자동으로 \(LiveTranslator.assistantFallbackModel)로 바꿔 시도해요.")
+                }
+
+                Section {
                     TextEditor(text: $settings.photoPrompt)
                         .frame(minHeight: 110)
                     Button("기본값으로") { settings.photoPrompt = AppSettings.defaultPhotoPrompt }
@@ -302,7 +219,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Text("M88 Brain v0.2.1 · 통역 재시작 수정")
+                    Text("M88 Brain v0.5 · 카메라 라이브 추가")
                     Text("안경 촬영·음성 기능은 안경 계열을 확인한 뒤 추가돼요.")
                         .font(.caption).foregroundColor(.secondary)
                 }

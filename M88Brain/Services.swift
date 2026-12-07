@@ -56,6 +56,8 @@ final class AppSettings: ObservableObject {
     @Published var photoPrompt: String { didSet { UserDefaults.standard.set(photoPrompt, forKey: "photoPrompt") } }
     @Published var speechRate: Double { didSet { UserDefaults.standard.set(speechRate, forKey: "speechRate") } }
     @Published var liveModel: String { didSet { UserDefaults.standard.set(liveModel, forKey: "liveModel") } }
+    @Published var cameraModel: String { didSet { UserDefaults.standard.set(cameraModel, forKey: "cameraModel") } }
+    @Published var cameraInstruction: String { didSet { UserDefaults.standard.set(cameraInstruction, forKey: "cameraInstruction") } }
 
     init() {
         apiKey = KeychainStore.load()
@@ -64,6 +66,8 @@ final class AppSettings: ObservableObject {
         let rate = UserDefaults.standard.double(forKey: "speechRate")
         speechRate = rate > 0 ? rate : 0.5
         liveModel = UserDefaults.standard.string(forKey: "liveModel") ?? LiveTranslator.defaultModel
+        cameraModel = UserDefaults.standard.string(forKey: "cameraModel") ?? LiveTranslator.assistantDefaultModel
+        cameraInstruction = UserDefaults.standard.string(forKey: "cameraInstruction") ?? LiveTranslator.defaultAssistantInstruction
     }
 
     func saveKey(_ key: String) {
@@ -85,18 +89,24 @@ enum GeminiError: LocalizedError {
 }
 
 enum GeminiClient {
+    /// 한 번 묻고 답하기
     static func generate(apiKey: String, model: String, prompt: String, jpeg: Data? = nil) async throws -> String {
+        var parts: [[String: Any]] = [["text": prompt]]
+        if let jpeg = jpeg {
+            parts.append(["inline_data": ["mime_type": "image/jpeg", "data": jpeg.base64EncodedString()]])
+        }
+        return try await generate(apiKey: apiKey, model: model, contents: [["role": "user", "parts": parts]])
+    }
+
+    /// 여러 턴 대화 (contents: [{role, parts}])
+    static func generate(apiKey: String, model: String, contents: [[String: Any]]) async throws -> String {
         guard !apiKey.isEmpty else { throw GeminiError.message("설정 탭에서 Gemini API 키를 먼저 저장하세요.") }
         guard model.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil,
               let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent")
         else { throw GeminiError.message("모델 ID를 확인하세요.") }
 
-        var parts: [[String: Any]] = [["text": prompt]]
-        if let jpeg = jpeg {
-            parts.append(["inline_data": ["mime_type": "image/jpeg", "data": jpeg.base64EncodedString()]])
-        }
         let body: [String: Any] = [
-            "contents": [["parts": parts]],
+            "contents": contents,
             "generationConfig": ["maxOutputTokens": 2048],
         ]
 
@@ -188,6 +198,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         DispatchQueue.main.async {
             self.isSpeaking = false
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            NotificationCenter.default.post(name: .m88AudioIdle, object: nil)
         }
     }
 
@@ -209,6 +220,10 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 enum ImageTools {
     static func jpegForUpload(_ data: Data, maxSide: CGFloat = 1280) -> Data? {
         guard let img = UIImage(data: data) else { return nil }
+        return jpegForUpload(image: img, maxSide: maxSide)
+    }
+
+    static func jpegForUpload(image img: UIImage, maxSide: CGFloat = 1280) -> Data? {
         let size = img.size
         guard size.width > 0, size.height > 0 else { return nil }
         let scale = min(1, maxSide / max(size.width, size.height))

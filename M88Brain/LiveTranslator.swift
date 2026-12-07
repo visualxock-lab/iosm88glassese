@@ -34,8 +34,16 @@ final class LiveTranslator: NSObject, ObservableObject {
         }
     }
 
+    enum Mode {
+        case translate(lang: String)
+        case assistant(instruction: String)
+    }
+
     static let defaultModel = "gemini-4-live-translate"
     static let fallbackModel = "gemini-3.5-live-translate-preview"
+    static let assistantDefaultModel = "gemini-4-live"
+    static let assistantFallbackModel = "gemini-3.8-live"
+    static let defaultAssistantInstruction = "너는 사용자의 눈 역할을 하는 한국어 비서야. 사용자가 카메라로 비추는 화면(초당 한 장)을 보면서 질문에 답해. 외국어 글자(메뉴판, 표지판, 안내문 등)를 물으면 한국어로 번역하고 필요한 설명을 짧게 덧붙여. 소리로 들려줄 답이니 마크다운이나 목록 없이 자연스러운 구어체로 짧게 말해."
     static let endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     static let languages: [Language] = [
         Language(name: "한국어", code: "ko"),
@@ -55,6 +63,7 @@ final class LiveTranslator: NSObject, ObservableObject {
     // 오디오
     private var engine = AVAudioEngine()
     private var player = AVAudioPlayerNode()
+    private var keepAlive = AVAudioPlayerNode()   // 무음 재생 → 이어폰 탭 신호를 계속 받기 위해
     private let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
     private let sendFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
     private var converter: AVAudioConverter?
@@ -80,6 +89,7 @@ final class LiveTranslator: NSObject, ObservableObject {
     private var apiKey = ""
     private var model = ""
     private var lang = "ko"
+    private var mode: Mode = .translate(lang: "ko")
     private var mic: MicSource = .phone
     private var toSpeaker = false
 
@@ -105,9 +115,46 @@ final class LiveTranslator: NSObject, ObservableObject {
         self.apiKey = key
         self.model = m.isEmpty ? LiveTranslator.defaultModel : m
         self.lang = lang
+        self.mode = .translate(lang: lang)
         self.mic = mic
         self.toSpeaker = toSpeaker
+        requestMicThenBegin()
+    }
 
+    /// 카메라 라이브용: 음성 대화 + 카메라 화면 (Gemini Live)
+    func startAssistant(apiKey: String, model: String, instruction: String, toSpeaker: Bool) {
+        guard !isRunning else { return }
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            status = "설정 탭에서 Gemini API 키를 먼저 저장하세요."
+            return
+        }
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ins = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.apiKey = key
+        self.model = m.isEmpty ? LiveTranslator.assistantDefaultModel : m
+        self.mode = .assistant(instruction: ins.isEmpty ? LiveTranslator.defaultAssistantInstruction : ins)
+        self.mic = .phone
+        self.toSpeaker = toSpeaker
+        requestMicThenBegin()
+    }
+
+    /// 카메라 화면 한 장(JPEG) 보내기. 초당 1장 정도로 부르면 됨.
+    func sendVideoFrame(_ jpeg: Data) {
+        q.async {
+            guard self.ready, let t = self.qTask else { return }
+            let video: [String: Any] = ["data": jpeg.base64EncodedString(), "mime_type": "image/jpeg"]
+            let realtime: [String: Any] = ["video": video]
+            LiveTranslator.sendJSON(["realtime_input": realtime], on: t)
+        }
+    }
+
+    private var isAssistant: Bool {
+        if case .assistant = mode { return true }
+        return false
+    }
+
+    private func requestMicThenBegin() {
         AVAudioSession.sharedInstance().requestRecordPermission { granted in
             DispatchQueue.main.async {
                 guard granted else {
@@ -120,6 +167,7 @@ final class LiveTranslator: NSObject, ObservableObject {
     }
 
     func stop() {
+        if !isRunning && userStopped { return }   // 이미 멈춰 있으면 오디오 세션을 건드리지 않음
         userStopped = true
         generation += 1
         q.async {
@@ -191,6 +239,10 @@ final class LiveTranslator: NSObject, ObservableObject {
         player = AVAudioPlayerNode()
         engine.attach(player)
         let input = engine.inputNode
+        if isAssistant && toSpeaker {
+            // 폰 스피커로 답할 때 자기 목소리를 다시 듣지 않도록 에코 제거
+            try? input.setVoiceProcessingEnabled(true)
+        }
         let inFormat = input.outputFormat(forBus: 0)
         guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {
             throw LiveError.message("마이크를 찾지 못했어요")
@@ -204,9 +256,14 @@ final class LiveTranslator: NSObject, ObservableObject {
             self?.handleMic(buffer)
         }
         engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+        keepAlive = AVAudioPlayerNode()
+        engine.attach(keepAlive)
+        engine.connect(keepAlive, to: engine.mainMixerNode, format: playFormat)
         engine.prepare()
         try engine.start()
         player.play()
+        keepAlive.scheduleBuffer(AudioCue.silence(), at: nil, options: .loops, completionHandler: nil)
+        keepAlive.play()
         lastAudioStart = Date()
     }
 
@@ -275,6 +332,7 @@ final class LiveTranslator: NSObject, ObservableObject {
     private func teardownEngine() {
         engine.inputNode.removeTap(onBus: 0)
         player.stop()
+        keepAlive.stop()
         engine.stop()
         engine.reset()
     }
@@ -330,15 +388,21 @@ final class LiveTranslator: NSObject, ObservableObject {
         }
         t.resume()
 
-        let translation: [String: Any] = ["targetLanguageCode": lang, "echoTargetLanguage": false]
-        let generationConfig: [String: Any] = ["responseModalities": ["AUDIO"], "translationConfig": translation]
         let empty: [String: Any] = [:]
-        let setupBody: [String: Any] = [
+        var setupBody: [String: Any] = [
             "model": "models/\(model)",
-            "generationConfig": generationConfig,
             "inputAudioTranscription": empty,
             "outputAudioTranscription": empty,
         ]
+        switch mode {
+        case .translate(let target):
+            let translation: [String: Any] = ["targetLanguageCode": target, "echoTargetLanguage": false]
+            setupBody["generationConfig"] = ["responseModalities": ["AUDIO"], "translationConfig": translation] as [String: Any]
+        case .assistant(let instruction):
+            let speech: [String: Any] = ["language_code": "ko-KR"]
+            setupBody["generationConfig"] = ["responseModalities": ["AUDIO"], "speechConfig": speech] as [String: Any]
+            setupBody["systemInstruction"] = ["parts": [["text": instruction]], "role": "user"] as [String: Any]
+        }
         LiveTranslator.sendJSON(["setup": setupBody], on: t)
         receive(on: t, gen: gen)
     }
@@ -386,6 +450,7 @@ final class LiveTranslator: NSObject, ObservableObject {
                 guard gen == self.generation else { return }
                 self.failures = 0
                 self.status = "통역 중 · \(self.model)"
+                self.player.scheduleBuffer(AudioCue.start, completionHandler: nil)  // 시작 알림음
             }
             return
         }
@@ -396,6 +461,13 @@ final class LiveTranslator: NSObject, ObservableObject {
             }
         }
         guard let sc = obj["serverContent"] as? [String: Any] else { return }
+        if (sc["interrupted"] as? Bool) == true {
+            // 사용자가 말을 끊으면 남은 답변 음성을 버림
+            DispatchQueue.main.async {
+                self.player.stop()
+                self.player.play()
+            }
+        }
 
         if let parts = (sc["modelTurn"] as? [String: Any])?["parts"] as? [[String: Any]] {
             for part in parts {
@@ -470,9 +542,12 @@ final class LiveTranslator: NSObject, ObservableObject {
             fail("API 키 문제로 연결하지 못했어요.\n\(reason.prefix(200))")
             return
         }
-        if model == LiveTranslator.defaultModel &&
+        let (primary, fallback) = isAssistant
+            ? (LiveTranslator.assistantDefaultModel, LiveTranslator.assistantFallbackModel)
+            : (LiveTranslator.defaultModel, LiveTranslator.fallbackModel)
+        if model == primary &&
             (low.contains("not found") || low.contains("not supported") || low.contains("unknown model")) {
-            model = LiveTranslator.fallbackModel
+            model = fallback
             status = "모델을 바꿔 다시 연결해요 (\(model))"
             connect()
             return

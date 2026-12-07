@@ -5,6 +5,7 @@ import SwiftUI
 struct InterpretView: View {
     @EnvironmentObject var live: LiveTranslator
     @EnvironmentObject var settings: AppSettings
+    @EnvironmentObject var tap: TapControl
 
     @AppStorage("liveLang") private var langCode = "ko"
     @AppStorage("liveMic") private var micRaw = LiveTranslator.MicSource.phone.rawValue
@@ -69,6 +70,15 @@ struct InterpretView: View {
                     }
                 } footer: {
                     Text("영상 번역: TV·PC로 영상을 틀고 아이폰을 스피커 가까이 두세요. 화면을 끄고 주머니에 넣어도 계속 통역해요. 켜 두는 동안 계속 요금이 나갈 수 있으니 다 쓰면 멈추세요.")
+                }
+
+                Section {
+                    Toggle("이어폰 탭으로 켜고 끄기", isOn: $tap.enabled)
+                    if tap.enabled && !tap.lastEvent.isEmpty {
+                        Text(tap.lastEvent).font(.caption).foregroundColor(.secondary)
+                    }
+                } footer: {
+                    Text("이어폰의 재생/일시정지 동작(보통 두 번 탭)으로 통역을 시작하고 멈춰요. 시작하면 '띠링↑', 멈추면 '띠링↓' 소리가 나요. 켜 두면 대기 중에도 무음을 재생해서, 그동안 다른 음악 앱의 재생/일시정지는 이 앱이 받아요.")
                 }
 
                 if !live.currentSource.isEmpty || !live.currentTarget.isEmpty {
