@@ -68,6 +68,10 @@ final class LiveTranslator: NSObject, ObservableObject {
     private let sendFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
     private var converter: AVAudioConverter?
     private var lastAudioStart = Date.distantPast
+    private var audioRetries = 0                  // 마이크 자동 복구 시도 횟수 (메인)
+    private var lastVoice = Date.distantPast      // 마이크에 실제 말소리가 있었던 마지막 시각 (메인)
+    private var interruptCount = 0                // 서버의 '끊김' 신호 횟수 (q)
+    private var clearedCount = 0                  // 실제로 답변 음성을 지운 횟수 (q)
 
     // 전송 (q에서만 만짐)
     private let q = DispatchQueue(label: "kr.m88.live")
@@ -200,11 +204,14 @@ final class LiveTranslator: NSObject, ObservableObject {
         }
         userStopped = false
         failures = 0
+        audioRetries = 0
         isRunning = true
         q.async {
             self.sentBytes = 0
             self.receivedBytes = 0
             self.ticks = 0
+            self.interruptCount = 0
+            self.clearedCount = 0
         }
         connect()
     }
@@ -271,7 +278,24 @@ final class LiveTranslator: NSObject, ObservableObject {
         teardownEngine()
         let s = AVAudioSession.sharedInstance()
         try? s.overrideOutputAudioPort(.none)
-        try? s.setActive(false, options: .notifyOthersOnDeactivation)
+        // 카메라 모드는 카메라가 켜진 채로 세션을 끄면 다시 켤 때 마이크가 안 붙는 경우가 있어서 끄지 않음
+        if !isAssistant {
+            try? s.setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    /// 마이크 소리가 3초 넘게 안 들어오면 오디오 엔진을 다시 켬 (최대 2번)
+    private func recoverAudio() {
+        guard isRunning, audioRetries < 2, Date().timeIntervalSince(lastAudioStart) > 3 else { return }
+        audioRetries += 1
+        teardownEngine()
+        do {
+            try configureSession()
+            try startAudio()
+            status = "마이크를 다시 켰어요 (\(audioRetries)/2) · \(model)"
+        } catch {
+            fail("마이크를 다시 켜지 못했어요: \(error.localizedDescription)")
+        }
     }
 
     /// 오디오 스레드에서 호출됨
@@ -281,7 +305,10 @@ final class LiveTranslator: NSObject, ObservableObject {
             var sum: Float = 0
             for i in 0..<n { sum += ch[i] * ch[i] }
             let lv = Double(min(1, sqrt(sum / Float(n)) * 8))
-            DispatchQueue.main.async { self.level = max(lv, self.level * 0.8) }
+            DispatchQueue.main.async {
+                self.level = max(lv, self.level * 0.8)
+                if lv > 0.15 { self.lastVoice = Date() }
+            }
         }
 
         guard let conv = converter else { return }
@@ -462,10 +489,13 @@ final class LiveTranslator: NSObject, ObservableObject {
         }
         guard let sc = obj["serverContent"] as? [String: Any] else { return }
         if (sc["interrupted"] as? Bool) == true {
-            // 사용자가 말을 끊으면 남은 답변 음성을 버림
+            q.async { self.interruptCount += 1 }
+            // 실제로 내가 말하는 중일 때만 남은 답변 음성을 버림 (카메라 화면 때문에 오는 신호는 무시)
             DispatchQueue.main.async {
+                guard Date().timeIntervalSince(self.lastVoice) < 1.5 else { return }
                 self.player.stop()
                 self.player.play()
+                self.q.async { self.clearedCount += 1 }
             }
         }
 
@@ -515,10 +545,11 @@ final class LiveTranslator: NSObject, ObservableObject {
             let sent = Double(sentBytes) / 32000.0       // 16kHz·16bit
             let recv = Double(receivedBytes) / 48000.0   // 24kHz·16bit
             let micSilent = Date().timeIntervalSince(lastMicData) > 3
-            let text = String(format: "보낸 소리 %.0f초 · 받은 번역 %.0f초", sent, recv)
+            let text = String(format: "보낸 소리 %.0f초 · 받은 음성 %.0f초 · 끊김 신호 %d/%d", sent, recv, clearedCount, interruptCount)
                 + (micSilent ? " · ⚠️ 마이크 소리가 안 들어와요" : "")
             DispatchQueue.main.async {
                 if self.isRunning { self.stats = text }
+                if micSilent { self.recoverAudio() }
             }
         }
         guard ready, !pending.isEmpty, let t = qTask else { return }

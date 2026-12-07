@@ -143,6 +143,7 @@ struct CameraLiveView: View {
                             assistant.stop()
                         } else {
                             if live.isRunning { live.stop() }
+                            camera.stop()   // 오디오를 먼저 켜고 카메라를 다시 켬
                             assistant.startAssistant(apiKey: settings.apiKey,
                                                      model: settings.cameraModel,
                                                      instruction: settings.cameraInstruction,
@@ -211,6 +212,11 @@ struct CameraLiveView: View {
             }
             .onChange(of: assistant.isRunning) { running in
                 camera.sending = running
+                if running {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { camera.start() }
+                } else if !camera.running {
+                    camera.start()
+                }
             }
         }
     }
