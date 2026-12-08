@@ -726,6 +726,11 @@ final class LiveTranslator: NSObject, ObservableObject {
         if !s.isEmpty || !t.isEmpty {
             history.insert(Line(source: s, target: t), at: 0)
             if history.count > 100 { history.removeLast() }
+            if isAssistant {
+                TripLog.shared.add(kind: .camera, title: t.isEmpty ? s : t, text: "나: \(s)\nGemini: \(t)")
+            } else {
+                TripLog.shared.add(kind: .interpret, title: t.isEmpty ? s : t, text: "원문: \(s)\n번역: \(t)")
+            }
         }
         currentSource = ""
         currentTarget = ""

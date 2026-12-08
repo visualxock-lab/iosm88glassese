@@ -116,6 +116,7 @@ struct CameraLiveView: View {
     var body: some View {
         NavigationStack {
             List {
+                OfflineBanner()
                 Section {
                     ZStack(alignment: .bottomLeading) {
                         if camera.authorized {

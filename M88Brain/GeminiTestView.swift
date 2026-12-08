@@ -26,18 +26,26 @@ struct GeminiTestView: View {
 
     @State private var busy = false
     @State private var route = Speaker.currentRoute
+    @State private var showLog = false
 
     private var cameraAvailable: Bool { UIImagePickerController.isSourceTypeAvailable(.camera) }
 
     var body: some View {
         NavigationStack {
             Form {
+                OfflineBanner()
                 photoSection
                 if !photoChat.isEmpty { photoChatSection }
                 questionSection
                 outputSection
             }
-            .navigationTitle("Gemini")
+            .navigationTitle("사진")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { showLog = true } label: { Label("여행 기록", systemImage: "book") }
+                }
+            }
+            .sheet(isPresented: $showLog) { TripLogSheet() }
             .onChange(of: photoItem) { newItem in
                 Task {
                     guard let newItem = newItem,
@@ -167,7 +175,10 @@ struct GeminiTestView: View {
         photoChat = []
         followUp = ""
         send(contents: photoContents) { text, ok in
-            if ok { photoContents.append(["role": "model", "parts": [["text": text]]]) }
+            if ok {
+                photoContents.append(["role": "model", "parts": [["text": text]]])
+                TripLog.shared.add(kind: .photo, title: text, text: text)
+            }
             photoChat.append(ChatTurn(isUser: false, text: text))
         }
     }
@@ -183,6 +194,7 @@ struct GeminiTestView: View {
             if ok {
                 photoContents = contents
                 photoContents.append(["role": "model", "parts": [["text": text]]])
+                TripLog.shared.add(kind: .photo, title: q, text: "질문: \(q)\n답: \(text)")
             }
             photoChat.append(ChatTurn(isUser: false, text: text))
         }

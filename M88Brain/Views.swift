@@ -149,6 +149,16 @@ struct SettingsView: View {
                     } label: {
                         Label("안경 연결 (검색·계열 판별)", systemImage: "eyeglasses")
                     }
+                    NavigationLink {
+                        TripLogView()
+                    } label: {
+                        Label("여행 기록 · 영수증", systemImage: "book")
+                    }
+                    NavigationLink {
+                        OfflineView()
+                    } label: {
+                        Label("오프라인 모드", systemImage: "wifi.slash")
+                    }
                 }
 
                 TravelSettingsSection()
@@ -227,7 +237,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Text("M88 Brain v0.9 · 바로 켜기·여행 설정·보여주기")
+                    Text("M88 Brain v1.0 · 오프라인·여행 기록·영수증")
                     Text("안경 촬영·음성 기능은 안경 계열을 확인한 뒤 추가돼요.")
                         .font(.caption).foregroundColor(.secondary)
                 }

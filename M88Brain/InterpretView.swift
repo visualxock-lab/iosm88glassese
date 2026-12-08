@@ -15,6 +15,7 @@ struct InterpretView: View {
     var body: some View {
         NavigationStack {
             List {
+                OfflineBanner()
                 Section {
                     Picker("번역할 언어", selection: $langCode) {
                         ForEach(LiveTranslator.languages, id: \.self) { l in

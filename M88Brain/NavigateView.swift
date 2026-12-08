@@ -327,6 +327,7 @@ struct NavigateView: View {
             do {
                 let d = try await Navigator.resolve(apiKey: key, model: model, request: req, photo: pic, context: context)
                 result = d
+                TripLog.shared.add(kind: .navigate, title: d.name, text: "\(req) → \(d.query)")
                 busy = false
                 if open { Navigator.openGoogleMaps(d.query, mode: m) }
             } catch {

@@ -55,11 +55,12 @@ struct ContentView: View {
                 .tabItem { Label("길안내", systemImage: "map") }
                 .tag(AppTab.navigate)
             GeminiTestView()
-                .tabItem { Label("Gemini", systemImage: "sparkles") }
+                .tabItem { Label("사진", systemImage: "photo.on.rectangle") }
                 .tag(AppTab.gemini)
             SettingsView()
                 .tabItem { Label("설정", systemImage: "gearshape") }
                 .tag(AppTab.settings)
         }
+        .background(TranslationHost())   // 기기 안 번역 엔진 (오프라인 모드용)
     }
 }
