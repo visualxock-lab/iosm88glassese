@@ -160,7 +160,7 @@ struct GeminiTestView: View {
             "role": "user",
             "parts": [
                 ["inline_data": ["mime_type": "image/jpeg", "data": jpeg.base64EncodedString()]],
-                ["text": settings.photoPrompt + "\n\n" + AppSettings.speechRule],
+                ["text": settings.photoPrompt + "\n" + settings.extraInstruction() + "\n\n" + AppSettings.speechRule],
             ] as [[String: Any]],
         ]
         photoContents = [first]

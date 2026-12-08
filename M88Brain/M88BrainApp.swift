@@ -18,7 +18,9 @@ struct M88BrainApp: App {
                 .environmentObject(live)
                 .environmentObject(tap)
                 .environmentObject(coach)
+                .onOpenURL { url in AppRouter.shared.handle(url: url) }
                 .onAppear {
+                    Task { await ExchangeRates.refresh(settings.travelCurrency) }
                     coach.attach(live: live, settings: settings)
                     tap.attach(live: live)
                     tap.onToggle = {
@@ -39,18 +41,25 @@ struct M88BrainApp: App {
 }
 
 struct ContentView: View {
+    @ObservedObject private var router = AppRouter.shared
+
     var body: some View {
-        TabView {
+        TabView(selection: $router.tab) {
             InterpretView()
                 .tabItem { Label("통역", systemImage: "waveform") }
+                .tag(AppTab.interpret)
             CameraLiveView()
                 .tabItem { Label("카메라", systemImage: "camera.viewfinder") }
+                .tag(AppTab.camera)
             NavigateView()
                 .tabItem { Label("길안내", systemImage: "map") }
+                .tag(AppTab.navigate)
             GeminiTestView()
                 .tabItem { Label("Gemini", systemImage: "sparkles") }
+                .tag(AppTab.gemini)
             SettingsView()
                 .tabItem { Label("설정", systemImage: "gearshape") }
+                .tag(AppTab.settings)
         }
     }
 }

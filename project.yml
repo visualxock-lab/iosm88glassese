@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.8.0"
-    CURRENT_PROJECT_VERSION: "15"
+    MARKETING_VERSION: "0.9.0"
+    CURRENT_PROJECT_VERSION: "16"
 targets:
   M88Brain:
     type: application
@@ -35,3 +35,7 @@ targets:
           - bluetooth-central
           - audio
         ITSAppUsesNonExemptEncryption: false
+        CFBundleURLTypes:
+          - CFBundleURLName: kr.m88.brain
+            CFBundleURLSchemes:
+              - m88brain

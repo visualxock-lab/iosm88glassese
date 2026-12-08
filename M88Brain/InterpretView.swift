@@ -6,6 +6,7 @@ struct InterpretView: View {
     @EnvironmentObject var live: LiveTranslator
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var tap: TapControl
+    @ObservedObject private var router = AppRouter.shared
 
     @AppStorage("liveLang") private var langCode = "ko"
     @AppStorage("liveMic") private var micRaw = LiveTranslator.MicSource.phone.rawValue
@@ -89,6 +90,8 @@ struct InterpretView: View {
                     Text("통역이 꺼져 있을 때: 화면이 켜진 상태에서 이어폰을 탭하면 시작해요(잠긴 화면에서는 iOS가 막아요). 통역이 켜져 있을 때: 탭하면 일시정지 ↔ 재개, 잠긴 화면에서도 돼요. 재개 '띠링↑', 일시정지 '띠링↓'. 완전히 끄려면 통역 멈추기 버튼을 누르세요. 이 스위치를 켜 두면 다른 음악 앱의 재생/일시정지는 이 앱이 받아요.")
                 }
 
+                ShowToOtherSection()
+
                 CoachSection()
 
                 if !live.currentSource.isEmpty || !live.currentTarget.isEmpty {
@@ -124,7 +127,21 @@ struct InterpretView: View {
                 }
             }
             .navigationTitle("실시간 통역")
+            .onAppear { autoStartIfRequested() }
+            .onChange(of: router.autoStartInterpret) { _ in autoStartIfRequested() }
         }
+    }
+
+    /// 단축어·Siri로 '통역 시작'이 오면 마지막 설정으로 바로 시작
+    private func autoStartIfRequested() {
+        guard router.autoStartInterpret else { return }
+        router.autoStartInterpret = false
+        guard !live.isRunning else { return }
+        live.start(apiKey: settings.apiKey,
+                   model: settings.liveModel,
+                   lang: langCode,
+                   mic: LiveTranslator.MicSource(rawValue: micRaw) ?? .phone,
+                   toSpeaker: toSpeaker)
     }
 }
 

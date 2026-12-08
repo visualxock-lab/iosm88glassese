@@ -111,6 +111,7 @@ struct CameraLiveView: View {
     @StateObject private var camera = CameraController()
     @AppStorage("cameraToSpeaker") private var toSpeaker = false
     @State private var visible = false
+    @ObservedObject private var router = AppRouter.shared
 
     var body: some View {
         NavigationStack {
@@ -146,7 +147,7 @@ struct CameraLiveView: View {
                             if live.isRunning { live.stop() }
                             assistant.startAssistant(apiKey: settings.apiKey,
                                                      model: settings.cameraModel,
-                                                     instruction: settings.cameraInstruction,
+                                                     instruction: settings.cameraInstruction + "\n" + settings.extraInstruction(),
                                                      toSpeaker: toSpeaker)
                         }
                     } label: {
@@ -199,6 +200,7 @@ struct CameraLiveView: View {
                 }
             }
             .navigationTitle("카메라 라이브")
+            .onChange(of: router.autoStartCamera) { _ in autoStartIfRequested() }
             .onAppear {
                 visible = true
                 let a = assistant
@@ -206,6 +208,7 @@ struct CameraLiveView: View {
                     a?.sendVideoFrame(jpeg)
                 }
                 camera.start()
+                autoStartIfRequested()
             }
             .onDisappear {
                 visible = false
@@ -217,5 +220,17 @@ struct CameraLiveView: View {
                 camera.sending = running
             }
         }
+    }
+
+    /// 단축어·Siri·동작 버튼으로 '카메라 라이브 시작'이 오면 바로 시작
+    private func autoStartIfRequested() {
+        guard router.autoStartCamera else { return }
+        router.autoStartCamera = false
+        guard !assistant.isRunning else { return }
+        if live.isRunning { live.stop() }
+        assistant.startAssistant(apiKey: settings.apiKey,
+                                 model: settings.cameraModel,
+                                 instruction: settings.cameraInstruction + "\n" + settings.extraInstruction(),
+                                 toSpeaker: toSpeaker)
     }
 }

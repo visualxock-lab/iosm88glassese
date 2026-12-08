@@ -151,6 +151,8 @@ struct SettingsView: View {
                     }
                 }
 
+                TravelSettingsSection()
+
                 Section {
                     SecureField(settings.apiKey.isEmpty ? "API 키 붙여 넣기" : "저장됨 (바꾸려면 새로 입력)", text: $keyDraft)
                         .textInputAutocapitalization(.never)
@@ -225,7 +227,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Text("M88 Brain v0.8 · 길안내 추가")
+                    Text("M88 Brain v0.9 · 바로 켜기·여행 설정·보여주기")
                     Text("안경 촬영·음성 기능은 안경 계열을 확인한 뒤 추가돼요.")
                         .font(.caption).foregroundColor(.secondary)
                 }

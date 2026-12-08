@@ -58,6 +58,12 @@ final class AppSettings: ObservableObject {
     @Published var liveModel: String { didSet { UserDefaults.standard.set(liveModel, forKey: "liveModel") } }
     @Published var cameraModel: String { didSet { UserDefaults.standard.set(cameraModel, forKey: "cameraModel") } }
     @Published var cameraInstruction: String { didSet { UserDefaults.standard.set(cameraInstruction, forKey: "cameraInstruction") } }
+    // 여행 설정
+    @Published var travelLanguage: String { didSet { UserDefaults.standard.set(travelLanguage, forKey: "travelLanguage") } }
+    @Published var travelCurrency: String { didSet { UserDefaults.standard.set(travelCurrency, forKey: "travelCurrency") } }
+    @Published var priceConvert: Bool { didSet { UserDefaults.standard.set(priceConvert, forKey: "priceConvert") } }
+    @Published var foodPrefs: String { didSet { UserDefaults.standard.set(foodPrefs, forKey: "foodPrefs") } }
+    @Published var foodCard: String { didSet { UserDefaults.standard.set(foodCard, forKey: "foodCard") } }
 
     init() {
         apiKey = KeychainStore.load()
@@ -68,6 +74,26 @@ final class AppSettings: ObservableObject {
         liveModel = UserDefaults.standard.string(forKey: "liveModel") ?? LiveTranslator.defaultModel
         cameraModel = UserDefaults.standard.string(forKey: "cameraModel") ?? LiveTranslator.assistantDefaultModel
         cameraInstruction = UserDefaults.standard.string(forKey: "cameraInstruction") ?? LiveTranslator.defaultAssistantInstruction
+        let d = UserDefaults.standard
+        travelLanguage = d.string(forKey: "travelLanguage") ?? "일본어"
+        travelCurrency = d.string(forKey: "travelCurrency") ?? "JPY"
+        priceConvert = d.object(forKey: "priceConvert") as? Bool ?? true
+        foodPrefs = d.string(forKey: "foodPrefs") ?? ""
+        foodCard = d.string(forKey: "foodCard") ?? ""
+    }
+
+    /// 사진 번역·카메라 라이브 지시문 뒤에 붙는 여행 정보 (원화 환산, 음식 조건)
+    func extraInstruction() -> String {
+        var lines: [String] = []
+        if priceConvert, let r = ExchangeRates.cachedRate(travelCurrency) {
+            lines.append(String(format: "가격이 나오면 %@ 금액 뒤에 원화 환산을 괄호로 붙여 줘 (1 %@ = %.4f원, 대략 백 원 단위로).",
+                                travelCurrency, travelCurrency, r))
+        }
+        let f = foodPrefs.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !f.isEmpty {
+            lines.append("사용자의 음식 조건: \(f). 메뉴나 음식이 나오면 이 조건에 맞지 않을 수 있는 것을 꼭 짚어 줘.")
+        }
+        return lines.joined(separator: "\n")
     }
 
     func saveKey(_ key: String) {
