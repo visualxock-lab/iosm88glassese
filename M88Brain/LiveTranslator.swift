@@ -97,6 +97,12 @@ final class LiveTranslator: NSObject, ObservableObject {
     private var sentBytes = 0
     private var receivedBytes = 0
     private var lastMicData = Date.distantPast
+    private var playEndsAt = Date.distantPast     // 번역 음성이 다 나올 예상 시각 (q)
+    private var echoGate = false                  // 번역 음성이 나오는 동안 마이크를 무음으로 (q)
+    // 같은 언어 건너뛰기 (handle 안에서만 만짐)
+    private var turnGen = -1
+    private var turnInput = ""
+    private var sameLangTurn = false
     private var ticks = 0
 
     // 연결 (메인에서만 만짐)
@@ -226,6 +232,8 @@ final class LiveTranslator: NSObject, ObservableObject {
         restartTotal = 0
         restartPending = false
         isRunning = true
+        // 안경 마이크나 폰 스피커(에코 제거 없음)일 때는 번역 음성을 마이크가 다시 주워 반복 번역함 → 막기
+        let gate = mic == .glasses || (toSpeaker && !isAssistant)
         speaking = false
         awaitingSince = nil
         firstAudioAfterVoice = nil
@@ -235,6 +243,8 @@ final class LiveTranslator: NSObject, ObservableObject {
         secondsTick = 0
         latency = ""
         q.async {
+            self.echoGate = gate
+            self.playEndsAt = .distantPast
             self.sentBytes = 0
             self.receivedBytes = 0
             self.ticks = 0
@@ -360,7 +370,9 @@ final class LiveTranslator: NSObject, ObservableObject {
         q.async {
             self.lastMicData = Date()
             guard self.ready else { return }
-            self.pending.append(data)
+            // 번역 음성이 나오는 중(+0.5초 여유)이면 같은 길이의 무음을 보냄
+            let gated = self.echoGate && Date() < self.playEndsAt.addingTimeInterval(0.5)
+            self.pending.append(gated ? Data(count: data.count) : data)
             let limit = 16000 * 2 * 2  // 밀려 있으면 최근 2초만
             if self.pending.count > limit {
                 self.pending.removeFirst(self.pending.count - limit)
@@ -382,7 +394,11 @@ final class LiveTranslator: NSObject, ObservableObject {
             }
         }
         player.scheduleBuffer(buf, completionHandler: nil)
-        q.async { self.receivedBytes += pcm.count }
+        let dur = Double(n) / 24000.0
+        q.async {
+            self.receivedBytes += pcm.count
+            self.playEndsAt = max(Date(), self.playEndsAt).addingTimeInterval(dur)
+        }
         let arrived = Date()
         DispatchQueue.main.async { self.audioArrived(arrived) }
     }
@@ -639,11 +655,33 @@ final class LiveTranslator: NSObject, ObservableObject {
                 guard Date().timeIntervalSince(self.lastVoice) < 1.5 else { return }
                 self.player.stop()
                 self.player.play()
-                self.q.async { self.clearedCount += 1 }
+                self.q.async {
+                    self.clearedCount += 1
+                    self.playEndsAt = Date()
+                }
             }
         }
 
-        if let parts = (sc["modelTurn"] as? [String: Any])?["parts"] as? [[String: Any]] {
+        let inText = (sc["inputTranscription"] as? [String: Any])?["text"] as? String
+        let outRaw = (sc["outputTranscription"] as? [String: Any])?["text"] as? String
+        let turnDone = (sc["turnComplete"] as? Bool) == true
+
+        // 들은 말이 이미 목표 언어(예: 한국어)면 다시 읽지 않음 (모델이 가끔 같은 말을 되풀이함)
+        if gen != turnGen {
+            turnGen = gen
+            turnInput = ""
+            sameLangTurn = false
+        }
+        if let t = inText, !t.isEmpty, case .translate(let target) = mode {
+            turnInput += t
+            if !sameLangTurn, turnInput.count >= 4, LiveTranslator.isLanguage(turnInput, target) {
+                sameLangTurn = true
+                DispatchQueue.main.async { self.status = "같은 언어라 건너뛰는 중 · \(self.model)" }
+            }
+        }
+        let outText: String? = sameLangTurn ? nil : outRaw
+
+        if let parts = (sc["modelTurn"] as? [String: Any])?["parts"] as? [[String: Any]], !sameLangTurn {
             for part in parts {
                 if let inline = part["inlineData"] as? [String: Any],
                    let b64 = inline["data"] as? String,
@@ -652,10 +690,15 @@ final class LiveTranslator: NSObject, ObservableObject {
                 }
             }
         }
-
-        let inText = (sc["inputTranscription"] as? [String: Any])?["text"] as? String
-        let outText = (sc["outputTranscription"] as? [String: Any])?["text"] as? String
-        let turnDone = (sc["turnComplete"] as? Bool) == true
+        if turnDone {
+            if sameLangTurn {
+                DispatchQueue.main.async {
+                    if self.isRunning && !self.isPaused { self.status = "통역 중 · \(self.model)" }
+                }
+            }
+            turnInput = ""
+            sameLangTurn = false
+        }
         if inText == nil && outText == nil && !turnDone { return }
 
         DispatchQueue.main.async {
@@ -746,6 +789,30 @@ final class LiveTranslator: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self, !self.userStopped, gen == self.generation else { return }
             self.connect()
+        }
+    }
+
+    /// 글자 종류로 대충 언어 판별 (한국어·일본어·영어·중국어)
+    static func isLanguage(_ text: String, _ code: String) -> Bool {
+        var hangul = 0, kana = 0, han = 0, latin = 0
+        for u in text.unicodeScalars {
+            switch u.value {
+            case 0xAC00...0xD7A3, 0x1100...0x11FF, 0x3130...0x318F: hangul += 1
+            case 0x3040...0x30FF: kana += 1
+            case 0x4E00...0x9FFF: han += 1
+            case 0x41...0x5A, 0x61...0x7A: latin += 1
+            default: break
+            }
+        }
+        let total = hangul + kana + han + latin
+        guard total >= 3 else { return false }
+        let t = Double(total)
+        switch code {
+        case "ko": return Double(hangul) / t > 0.6
+        case "ja": return Double(kana) / t > 0.3
+        case "en": return Double(latin) / t > 0.8
+        case "zh-Hans", "zh": return kana == 0 && hangul == 0 && Double(han) / t > 0.8
+        default: return false
         }
     }
 

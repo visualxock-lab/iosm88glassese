@@ -31,6 +31,8 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     @Published var lastAnswer = ""
     @Published var log: [String] = []
     @Published var battery: Int?               // 33F4 '0B xx' 응답 (추정)
+    @Published var charging = false
+    @Published var capturingNow = false         // 화면 버튼 잠금용
     @Published var streaming = false            // 안경 카메라 라이브용 연속 촬영 중
     @Published var frameSeconds: Double?        // 사진 한 장에 걸린 시간
     @Published var lastFrameAt: Date?
@@ -83,6 +85,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var onStreamFrame: ((Data) -> Void)?
     private var streamFailures = 0
     private var streamUseFull = true
+    private var shotParam = 1
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
 
     // 앱의 다른 부분
@@ -131,15 +134,19 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
             state = "블루투스가 켜지면 연결할게요"
             return
         }
-        if let p = peripheral, p.state == .connected || p.state == .connecting { return }
-
-        // 1) 전에 연결했던 안경
-        if let s = UserDefaults.standard.string(forKey: "glassesID"), let id = UUID(uuidString: s),
-           let p = central.retrievePeripherals(withIdentifiers: [id]).first {
-            note("저장된 안경으로 연결: \(p.name ?? s)")
-            open(p)
+        if let p = peripheral, p.state == .connected || p.state == .connecting {
+            note("이미 연결 중이에요 (\(p.state == .connected ? "연결됨" : "응답 기다리는 중"))")
             return
         }
+
+        // 1) 전에 연결했던 안경 (방금 응답이 없었으면 한 번 건너뜀)
+        if !skipSavedOnce, let s = UserDefaults.standard.string(forKey: "glassesID"), let id = UUID(uuidString: s),
+           let p = central.retrievePeripherals(withIdentifiers: [id]).first {
+            note("저장된 안경으로 연결: \(p.name ?? s)")
+            open(p, fromSaved: true)
+            return
+        }
+        skipSavedOnce = false
         // 2) 이미 아이폰에 붙어 있는 안경
         if let p = central.retrieveConnectedPeripherals(withServices: [svcMain]).first {
             note("이미 연결된 안경 사용: \(p.name ?? "")")
@@ -175,19 +182,38 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         note("저장된 안경 지움")
     }
 
-    private func open(_ p: CBPeripheral) {
+    private func open(_ p: CBPeripheral, fromSaved: Bool = false) {
         if scanning { central.stopScan(); scanning = false }
         peripheral = p
         p.delegate = self
         state = "연결 중... \(p.name ?? "")"
         central.connect(p, options: nil)
+        // 응답이 없으면 아이폰은 끝없이 기다리므로 10초 뒤 다른 방법으로 다시 찾음
+        connectAttempt += 1
+        let attempt = connectAttempt
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self = self, attempt == self.connectAttempt, self.peripheral == p, p.state != .connected else { return }
+            self.note("10초 동안 응답 없음 → 연결 취소하고 다시 찾기")
+            self.central.cancelPeripheralConnection(p)
+            self.peripheral = nil
+            if fromSaved { self.skipSavedOnce = true }
+            if self.wantConnected || self.autoConnect {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.connect() }
+            } else {
+                self.state = "안경이 응답하지 않아요. 안경을 껐다 켜고 다시 해 보세요."
+            }
+        }
     }
+
+    private var connectAttempt = 0
+    private var skipSavedOnce = false
 
     private func resetSession() {
         chars = [:]
         subscribed = []
         initializing = false
         capturing = false
+        capturingNow = false
         cameraSessionOpen = false
         writeDone = nil
         photo.reset()
@@ -304,7 +330,16 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         if c.uuid == chEvent {
             handleEvent(v)
         } else {
-            if c.uuid == chInitN, v.count >= 2, v[0] == 0x0B, v[1] <= 100 { battery = Int(v[1]) }
+            // 0B xx yy: 배터리 xx%, yy=1이면 충전 중 (같은 값이 1초마다 반복돼서 바뀔 때만 기록)
+            if c.uuid == chInitN, v.count >= 3, v[0] == 0x0B, v[1] <= 100 {
+                let b = Int(v[1]), ch = v[2] == 1
+                if b != battery || ch != charging {
+                    battery = b
+                    charging = ch
+                    note("배터리 \(b)%" + (ch ? " · 충전 중" : ""))
+                }
+                return
+            }
             note("RX \(c.uuid.uuidString) (\(v.count)B) \(GlassesLink.hex(v))")
         }
     }
@@ -450,7 +485,8 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     }
 
     private func endAISession() {
-        guard ready else { return }
+        // 다른 촬영이 진행 중이면 닫지 않음 (닫으면 사진 전송이 중간에 끊김)
+        guard ready, !capturing, !streaming else { return }
         write(chCmd, command(5, 0)) { _ in }
     }
 
@@ -471,6 +507,8 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     /// 01 → (응답 후 0.5초) → 04 : 공식 앱 순서. full=false면 세션이 열려 있다고 보고 04만 보냄
     private func shoot(full: Bool, timeout: Double) {
         capturing = true
+        capturingNow = true
+        shotParam = photoParam
         captureToken += 1
         let token = captureToken
         photo.reset()
@@ -478,7 +516,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         captureStartedAt = Date()
         let fire: () -> Void = { [weak self] in
             guard let self = self, token == self.captureToken, self.capturing else { return }
-            self.write(self.chCmd, self.command(4, self.photoParam)) { ok in
+            self.write(self.chCmd, self.command(4, self.shotParam)) { ok in
                 if !ok { self.captureFailed("촬영 명령 실패") }
             }
         }
@@ -501,6 +539,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         do {
             if let jpeg = try photo.accept(v) {
                 capturing = false
+        capturingNow = false
                 captureToken += 1
                 let took = Date().timeIntervalSince(captureStartedAt)
                 frameSeconds = took
@@ -508,7 +547,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
                 progress = String(format: "사진 %dKB · %.1f초", jpeg.count / 1024, took)
                 note("사진 완료: \(jpeg.count)B · \(String(format: "%.1f", took))초")
                 guard let img = UIImage(data: jpeg) else { captureFailed("사진을 열 수 없어요"); return }
-                note("해상도 \(Int(img.size.width))x\(Int(img.size.height)) (04 값 \(photoParam))")
+                note("해상도 \(Int(img.size.width))x\(Int(img.size.height)) (04 값 \(shotParam))")
                 lastImage = img
                 switch purpose {
                 case .translate:
@@ -534,6 +573,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     private func captureFailed(_ why: String) {
         capturing = false
+        capturingNow = false
         captureToken += 1
         note("촬영 실패: \(why)")
         progress = why
@@ -557,7 +597,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     func startStream(onFrame: @escaping (Data) -> Void) -> Bool {
         guard ready else { return false }
-        if capturing { captureToken += 1; capturing = false }
+        if capturing { captureToken += 1; capturing = false; capturingNow = false }
         streaming = true
         purpose = .stream
         onStreamFrame = onFrame
@@ -575,6 +615,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         onStreamFrame = nil
         captureToken += 1
         capturing = false
+        capturingNow = false
         busy = ""
         purpose = .translate
         note("연속 촬영 멈춤")
@@ -736,7 +777,11 @@ struct GlassesLinkView: View {
         List {
             Section {
                 Text(link.state)
-                if let b = link.battery { Text("배터리(추정) \(b)%").font(.caption).foregroundColor(b < 20 ? .red : .secondary) }
+                if let b = link.battery {
+                    Text("배터리(추정) \(b)%" + (link.charging ? " · 충전 중" : ""))
+                        .font(.caption)
+                        .foregroundColor(b < 20 ? .red : .secondary)
+                }
                 if !link.busy.isEmpty { Text(link.busy).foregroundColor(.blue) }
                 if !link.progress.isEmpty { Text(link.progress).font(.caption).foregroundColor(.secondary) }
                 if link.ready {
@@ -745,6 +790,10 @@ struct GlassesLinkView: View {
                     Button("안경 연결하기") { link.connect() }
                 }
                 Toggle("앱을 켜면 자동 연결", isOn: $link.autoConnect)
+                Button("안경 다시 찾기 (연결이 멈췄을 때)") {
+                    link.forget()
+                    link.connect()
+                }
             } footer: {
                 Text("먼저 Genimiro 앱을 완전히 종료하세요 (안경은 한 앱하고만 연결돼요). 안경 소리가 아이폰 블루투스 오디오로도 연결돼 있어야 답이 안경에서 들려요.")
             }
@@ -756,7 +805,7 @@ struct GlassesLinkView: View {
                 .pickerStyle(.inline)
                 .labelsHidden()
                 Button("📷 지금 안경으로 찍어 보기 (시험)") { link.capture() }
-                    .disabled(!link.ready || link.streaming)
+                    .disabled(!link.ready || link.streaming || link.capturingNow)
             }
 
             Section {
