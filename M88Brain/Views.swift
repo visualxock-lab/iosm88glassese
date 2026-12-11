@@ -242,7 +242,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Text("M88 Brain v1.2 · 안경 AI 버튼·안경 카메라(실험)")
+                    Text("M88 Brain v1.3 · 안경 카메라 라이브(실험)")
                     Text("안경 촬영·음성 기능은 안경 계열을 확인한 뒤 추가돼요.")
                         .font(.caption).foregroundColor(.secondary)
                 }

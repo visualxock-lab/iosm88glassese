@@ -110,6 +110,9 @@ struct CameraLiveView: View {
     @StateObject private var assistant = LiveTranslator()
     @StateObject private var camera = CameraController()
     @AppStorage("cameraToSpeaker") private var toSpeaker = false
+    @AppStorage("cameraSource") private var source = "phone"     // phone / glasses
+    @ObservedObject private var glasses = GlassesLink.shared
+    @State private var glassesError = ""
     @State private var visible = false
     @ObservedObject private var router = AppRouter.shared
 
@@ -119,7 +122,17 @@ struct CameraLiveView: View {
                 OfflineBanner()
                 Section {
                     ZStack(alignment: .bottomLeading) {
-                        if camera.authorized {
+                        if source == "glasses" {
+                            Color.black
+                            if let img = glasses.lastImage {
+                                Image(uiImage: img).resizable().scaledToFit()
+                            } else {
+                                Text(glasses.ready ? "라이브를 시작하면 안경 화면이 여기 보여요" : "안경이 연결되지 않았어요\n(설정 > 안경 AI 버튼에서 연결)")
+                                    .multilineTextAlignment(.center)
+                                    .foregroundColor(.white)
+                                    .padding()
+                            }
+                        } else if camera.authorized {
                             CameraPreview(session: camera.session)
                         } else {
                             Color.black
@@ -128,7 +141,7 @@ struct CameraLiveView: View {
                                 .padding()
                         }
                         if assistant.isRunning {
-                            Label("Gemini가 보는 중 (초당 1장)", systemImage: "eye")
+                            Label(liveLabel, systemImage: "eye")
                                 .font(.caption)
                                 .padding(6)
                                 .background(.ultraThinMaterial)
@@ -145,11 +158,7 @@ struct CameraLiveView: View {
                         if assistant.isRunning {
                             assistant.stop()
                         } else {
-                            if live.isRunning { live.stop() }
-                            assistant.startAssistant(apiKey: settings.apiKey,
-                                                     model: settings.cameraModel,
-                                                     instruction: settings.cameraInstruction + "\n" + settings.extraInstruction(),
-                                                     toSpeaker: toSpeaker)
+                            startLive()
                         }
                     } label: {
                         HStack {
@@ -162,6 +171,20 @@ struct CameraLiveView: View {
                         .padding(.vertical, 6)
                     }
                     .foregroundColor(assistant.isRunning ? .red : .accentColor)
+                    Picker("카메라", selection: $source) {
+                        Text("폰 카메라").tag("phone")
+                        Text("안경 카메라").tag("glasses")
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(assistant.isRunning)
+                    if source == "glasses" {
+                        Text(glassesStatus)
+                            .font(.caption)
+                            .foregroundColor(glasses.ready ? .green : .orange)
+                        if !glassesError.isEmpty {
+                            Text(glassesError).font(.caption).foregroundColor(.red)
+                        }
+                    }
                     Toggle("답을 폰 스피커로", isOn: $toSpeaker)
                         .disabled(assistant.isRunning)
                     Text(assistant.status).font(.footnote).foregroundColor(.secondary)
@@ -213,17 +236,22 @@ struct CameraLiveView: View {
                 camera.onFrame = { [weak a] jpeg in
                     a?.sendVideoFrame(jpeg)
                 }
-                camera.start()
+                if source == "phone" { camera.start() }
                 autoStartIfRequested()
             }
             .onDisappear {
                 visible = false
-                if assistant.isRunning { assistant.stop() }
+                // 안경 카메라 라이브는 폰을 주머니에 넣고 쓰므로 탭을 떠나도 계속 (멈추기 버튼으로 끔)
+                if assistant.isRunning && source == "phone" { assistant.stop() }
                 camera.stop()
             }
             .onChange(of: assistant.isRunning) { running in
                 // 카메라는 탭이 보이는 동안 계속 켜 두고, 라이브 중일 때만 화면을 보냄
-                camera.sending = running
+                camera.sending = running && source == "phone"
+                if !running { glasses.stopStream() }
+            }
+            .onChange(of: source) { s in
+                if s == "phone" { camera.start() } else { camera.stop() }
             }
         }
     }
@@ -233,10 +261,40 @@ struct CameraLiveView: View {
         guard router.autoStartCamera else { return }
         router.autoStartCamera = false
         guard !assistant.isRunning else { return }
+        startLive()
+    }
+
+    private var liveLabel: String {
+        guard source == "glasses" else { return "Gemini가 보는 중 (초당 1장)" }
+        if let s = glasses.frameSeconds { return String(format: "안경 화면 · 장당 %.0f초", s) }
+        return "안경 화면 · 장당 약 9초"
+    }
+
+    private var glassesStatus: String {
+        guard glasses.ready else { return "안경 연결 필요 (설정 > 안경 AI 버튼)" }
+        if let b = glasses.battery { return "✓ 안경 연결됨 · 배터리(추정) \(b)%" }
+        return "✓ 안경 연결됨"
+    }
+
+    private func startLive() {
+        glassesError = ""
+        if source == "glasses" && !glasses.ready {
+            glassesError = "안경이 준비되지 않았어요. 설정 > 안경 AI 버튼에서 먼저 연결하세요."
+            glasses.connect()
+            return
+        }
         if live.isRunning { live.stop() }
+        var instruction = settings.cameraInstruction + "\n" + settings.extraInstruction()
+        if source == "glasses" { instruction += "\n" + GlassesLink.liveNote }
         assistant.startAssistant(apiKey: settings.apiKey,
                                  model: settings.cameraModel,
-                                 instruction: settings.cameraInstruction + "\n" + settings.extraInstruction(),
+                                 instruction: instruction,
                                  toSpeaker: toSpeaker)
+        if source == "glasses" {
+            let a = assistant
+            if !glasses.startStream(onFrame: { [weak a] jpeg in a?.sendVideoFrame(jpeg) }) {
+                glassesError = "안경 연속 촬영을 시작하지 못했어요."
+            }
+        }
     }
 }

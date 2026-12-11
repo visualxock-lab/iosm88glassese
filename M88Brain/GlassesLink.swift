@@ -30,6 +30,13 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     @Published var lastImage: UIImage?
     @Published var lastAnswer = ""
     @Published var log: [String] = []
+    @Published var battery: Int?               // 33F4 '0B xx' 응답 (추정)
+    @Published var streaming = false            // 안경 카메라 라이브용 연속 촬영 중
+    @Published var frameSeconds: Double?        // 사진 한 장에 걸린 시간
+    @Published var lastFrameAt: Date?
+    @Published var photoParam: Int {            // 촬영 명령 04의 마지막 값 (실험)
+        didSet { UserDefaults.standard.set(photoParam, forKey: "glassesPhotoParam") }
+    }
     @Published var buttonAction: ButtonAction {
         didSet { UserDefaults.standard.set(buttonAction.rawValue, forKey: "glassesButton") }
     }
@@ -69,6 +76,13 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var lastPhotoPacketLog = Date.distantPast
     private var voicePackets = 0
     private var endAfterSpeech = false
+    private enum Purpose { case translate, stream }
+    private var purpose: Purpose = .translate
+    private var cameraSessionOpen = false       // 33F6 '06 … 01 04' = 안경 촬영 세션 열림
+    private var captureStartedAt = Date()
+    private var onStreamFrame: ((Data) -> Void)?
+    private var streamFailures = 0
+    private var streamUseFull = true
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
 
     // 앱의 다른 부분
@@ -80,6 +94,8 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         let d = UserDefaults.standard
         _buttonAction = Published(initialValue: ButtonAction(rawValue: d.string(forKey: "glassesButton") ?? "") ?? .photo)
         _autoConnect = Published(initialValue: d.bool(forKey: "glassesAuto"))
+        let pp = d.integer(forKey: "glassesPhotoParam")
+        _photoParam = Published(initialValue: (1...3).contains(pp) ? pp : 1)
         super.init()
         central = CBCentralManager(delegate: self, queue: .main)
         NotificationCenter.default.addObserver(forName: .m88AudioIdle, object: nil, queue: .main) { [weak self] _ in
@@ -172,6 +188,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         subscribed = []
         initializing = false
         capturing = false
+        cameraSessionOpen = false
         writeDone = nil
         photo.reset()
         busy = ""
@@ -222,6 +239,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         guard p == peripheral else { return }
         ready = false
+        if streaming { stopStream() }
         resetSession()
         note("연결 끊김" + (error.map { ": \($0.localizedDescription)" } ?? ""))
         if wantConnected || autoConnect {
@@ -286,6 +304,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         if c.uuid == chEvent {
             handleEvent(v)
         } else {
+            if c.uuid == chInitN, v.count >= 2, v[0] == 0x0B, v[1] <= 100 { battery = Int(v[1]) }
             note("RX \(c.uuid.uuidString) (\(v.count)B) \(GlassesLink.hex(v))")
         }
     }
@@ -381,6 +400,11 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
             note("AI OFF")
             return
         }
+        if b.count == 10 && b[0] == 6 {
+            cameraSessionOpen = b[8] == 1
+            note(cameraSessionOpen ? "안경 촬영 세션 열림" : "안경 촬영 세션 닫힘")
+            return
+        }
         if b.count >= 8 {
             let type = Int(b[0]) | (Int(b[1]) << 8)
             if type == 3 { photoPacket(v); return }
@@ -394,6 +418,10 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     }
 
     private func buttonPressed() {
+        if streaming {
+            note("안경 카메라 라이브 중이라 버튼은 무시해요")
+            return
+        }
         switch buttonAction {
         case .photo:
             capture()
@@ -430,31 +458,42 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     /// 안경 카메라로 한 장 찍어서 번역 (AI 버튼 또는 화면의 시험 버튼)
     func capture() {
-        guard ready, !capturing else {
-            note(capturing ? "이미 촬영 중" : "안경이 준비되지 않았어요")
+        guard ready, !capturing, !streaming else {
+            note(streaming ? "안경 카메라 라이브 중이에요" : capturing ? "이미 촬영 중" : "안경이 준비되지 않았어요")
             return
         }
+        purpose = .translate
+        busy = "📷 촬영 중"
+        beginBackground()
+        shoot(full: true, timeout: 30)
+    }
+
+    /// 01 → (응답 후 0.5초) → 04 : 공식 앱 순서. full=false면 세션이 열려 있다고 보고 04만 보냄
+    private func shoot(full: Bool, timeout: Double) {
         capturing = true
         captureToken += 1
         let token = captureToken
         photo.reset()
-        busy = "📷 촬영 중"
         progress = ""
-        beginBackground()
-        // 01 → (응답 후 0.5초) → 04 : 공식 앱 순서
-        write(chCmd, command(1, 2)) { [weak self] ok in
-            guard let self = self, token == self.captureToken else { return }
-            guard ok else { self.captureFailed("촬영 준비 명령 실패"); return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                guard token == self.captureToken, self.capturing else { return }
-                self.write(self.chCmd, self.command(4, 1)) { ok2 in
-                    if !ok2 { self.captureFailed("촬영 명령 실패") }
-                }
+        captureStartedAt = Date()
+        let fire: () -> Void = { [weak self] in
+            guard let self = self, token == self.captureToken, self.capturing else { return }
+            self.write(self.chCmd, self.command(4, self.photoParam)) { ok in
+                if !ok { self.captureFailed("촬영 명령 실패") }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+        if full {
+            write(chCmd, command(1, 2)) { [weak self] ok in
+                guard let self = self, token == self.captureToken else { return }
+                guard ok else { self.captureFailed("촬영 준비 명령 실패"); return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { fire() }
+            }
+        } else {
+            fire()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             guard let self = self, token == self.captureToken, self.capturing else { return }
-            self.captureFailed("사진이 30초 안에 오지 않았어요")
+            self.captureFailed("사진이 \(Int(timeout))초 안에 오지 않았어요")
         }
     }
 
@@ -463,12 +502,23 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
             if let jpeg = try photo.accept(v) {
                 capturing = false
                 captureToken += 1
-                progress = "사진 \(jpeg.count / 1024)KB"
-                note("사진 완료: \(jpeg.count)B")
+                let took = Date().timeIntervalSince(captureStartedAt)
+                frameSeconds = took
+                lastFrameAt = Date()
+                progress = String(format: "사진 %dKB · %.1f초", jpeg.count / 1024, took)
+                note("사진 완료: \(jpeg.count)B · \(String(format: "%.1f", took))초")
                 guard let img = UIImage(data: jpeg) else { captureFailed("사진을 열 수 없어요"); return }
-                note("해상도 \(Int(img.size.width))x\(Int(img.size.height))")
+                note("해상도 \(Int(img.size.width))x\(Int(img.size.height)) (04 값 \(photoParam))")
                 lastImage = img
-                analyze(jpeg)
+                switch purpose {
+                case .translate:
+                    analyze(jpeg)
+                case .stream:
+                    streamFailures = 0
+                    streamUseFull = false
+                    onStreamFrame?(jpeg)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.nextStreamFrame() }
+                }
             } else {
                 progress = "사진 받는 중 \(photo.count)/\(photo.total)"
                 if Date().timeIntervalSince(lastPhotoPacketLog) > 1 {
@@ -485,16 +535,62 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private func captureFailed(_ why: String) {
         capturing = false
         captureToken += 1
-        busy = ""
         note("촬영 실패: \(why)")
         progress = why
+        if purpose == .stream {
+            guard streaming else { return }
+            streamFailures += 1
+            streamUseFull = true          // 다음엔 01부터 다시
+            if streamFailures >= 4 {
+                note("연속 촬영이 계속 실패해서 멈춰요")
+                stopStream()
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.nextStreamFrame() }
+            return
+        }
+        busy = ""
         say("사진을 받지 못했어요.")
+    }
+
+    // MARK: - 안경 카메라 라이브 (사진을 쉬지 않고 계속 찍어서 넘김)
+
+    func startStream(onFrame: @escaping (Data) -> Void) -> Bool {
+        guard ready else { return false }
+        if capturing { captureToken += 1; capturing = false }
+        streaming = true
+        purpose = .stream
+        onStreamFrame = onFrame
+        streamFailures = 0
+        streamUseFull = true
+        busy = "🎥 안경 카메라 라이브"
+        note("연속 촬영 시작")
+        nextStreamFrame()
+        return true
+    }
+
+    func stopStream() {
+        guard streaming else { return }
+        streaming = false
+        onStreamFrame = nil
+        captureToken += 1
+        capturing = false
+        busy = ""
+        purpose = .translate
+        note("연속 촬영 멈춤")
+        endAISession()
+    }
+
+    private func nextStreamFrame() {
+        guard streaming, ready, !capturing else { return }
+        // 세션이 열려 있으면 04만 보내서 1초쯤 아낌 (안 되면 다음엔 01부터)
+        shoot(full: streamUseFull || !cameraSessionOpen, timeout: 15)
     }
 
     private func analyze(_ jpeg: Data) {
         guard let settings = settings else { return }
         busy = "🤔 번역 중"
-        let prompt = settings.photoPrompt + "\n" + settings.extraInstruction() + "\n" + AppSettings.speechRule
+        let prompt = settings.photoPrompt + "\n" + settings.extraInstruction() + "\n" + GlassesLink.lowResNote + "\n" + AppSettings.speechRule
         let key = settings.apiKey
         let model = settings.model
         // 메모리·전송량을 줄이려고 긴 변을 1600px로
@@ -551,6 +647,9 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
             bgTask = .invalid
         }
     }
+
+    static let lowResNote = "이 사진은 안경 카메라(640x480 저화질)로 찍은 거야. 확실히 읽히는 글자만 번역하고, 흐리거나 작아서 안 읽히는 부분은 절대 짐작해서 지어내지 마. 핵심 글자가 안 읽히면 '더 가까이서 다시 찍어 주세요'라고 짧게 말해."
+    static let liveNote = "지금 화면은 폰이 아니라 안경 카메라 사진이야. 640x480 저화질이고 약 8~10초마다 한 장씩 갱신돼서 조금 늦을 수 있어. 확실히 보이는 것만 말하고, 글자가 안 읽히면 지어내지 말고 '조금 더 가까이 보고 몇 초만 기다려 주세요'라고 말해."
 
     static func shrink(_ jpeg: Data, maxSide: CGFloat) -> Data {
         guard let img = UIImage(data: jpeg) else { return jpeg }
@@ -637,6 +736,7 @@ struct GlassesLinkView: View {
         List {
             Section {
                 Text(link.state)
+                if let b = link.battery { Text("배터리(추정) \(b)%").font(.caption).foregroundColor(b < 20 ? .red : .secondary) }
                 if !link.busy.isEmpty { Text(link.busy).foregroundColor(.blue) }
                 if !link.progress.isEmpty { Text(link.progress).font(.caption).foregroundColor(.secondary) }
                 if link.ready {
@@ -656,7 +756,20 @@ struct GlassesLinkView: View {
                 .pickerStyle(.inline)
                 .labelsHidden()
                 Button("📷 지금 안경으로 찍어 보기 (시험)") { link.capture() }
-                    .disabled(!link.ready)
+                    .disabled(!link.ready || link.streaming)
+            }
+
+            Section {
+                Picker("촬영 명령 04의 값", selection: $link.photoParam) {
+                    Text("1 (기본)").tag(1)
+                    Text("2").tag(2)
+                    Text("3").tag(3)
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text("실험: 사진 크기")
+            } footer: {
+                Text("값을 바꾸고 '지금 찍어 보기'를 해서 기록의 해상도가 달라지는지 보세요. 사진이 안 오면 1로 되돌리세요.")
             }
 
             if link.lastImage != nil || !link.lastAnswer.isEmpty {
