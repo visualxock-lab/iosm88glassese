@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 /// 안경 마이크 음성 패킷(Opus) 처리
 /// 패킷: [종류=2 (2B)][? (2B)][? (2B)][뒤 길이 (2B)][프레임 수 (1B)] + 프레임마다 [길이 1B][Opus 데이터]
@@ -123,4 +124,69 @@ enum OggOpusWriter {
     private static func le16(_ v: UInt16) -> [UInt8] { [UInt8(v & 0xFF), UInt8(v >> 8)] }
     private static func le32(_ v: UInt32) -> [UInt8] { (0..<4).map { UInt8((v >> (8 * UInt32($0))) & 0xFF) } }
     private static func le64(_ v: UInt64) -> [UInt8] { (0..<8).map { UInt8((v >> (8 * UInt64($0))) & 0xFF) } }
+}
+
+
+/// 안경 음성(Opus)을 풀어서 소리 크기(dB)를 잼 — 말 끝 판단용
+final class OpusLevelMeter {
+    private var converter: AVAudioConverter?
+    private var inFormat: AVAudioFormat?
+    private var framesPerPacket: UInt32 = 0
+    private let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false)!
+    private var errors = 0
+    private(set) var failed = false
+    private(set) var decoded = 0
+
+    /// 패킷 하나의 소리 크기 (dBFS). 풀지 못하면 nil
+    func level(_ packet: Data) -> Double? {
+        guard !failed, !packet.isEmpty else { return nil }
+        let spp = UInt32(GlassesVoice.samples(packet))
+        if converter == nil || spp != framesPerPacket {
+            var asbd = AudioStreamBasicDescription(
+                mSampleRate: 48000, mFormatID: kAudioFormatOpus, mFormatFlags: 0,
+                mBytesPerPacket: 0, mFramesPerPacket: spp, mBytesPerFrame: 0,
+                mChannelsPerFrame: 1, mBitsPerChannel: 0, mReserved: 0)
+            guard let f = AVAudioFormat(streamDescription: &asbd),
+                  let c = AVAudioConverter(from: f, to: outFormat) else {
+                failed = true
+                return nil
+            }
+            inFormat = f
+            converter = c
+            framesPerPacket = spp
+        }
+        guard let conv = converter, let fmt = inFormat else { return nil }
+        let cb = AVAudioCompressedBuffer(format: fmt, packetCapacity: 1, maximumPacketSize: packet.count)
+        packet.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { cb.data.copyMemory(from: base, byteCount: packet.count) }
+        }
+        cb.packetDescriptions?.pointee = AudioStreamPacketDescription(
+            mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(packet.count))
+        cb.packetCount = 1
+        cb.byteLength = UInt32(packet.count)
+        guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: AVAudioFrameCount(spp) * 2) else { return nil }
+        var fed = false
+        var err: NSError?
+        let status = conv.convert(to: out, error: &err) { _, st in
+            if fed {
+                st.pointee = .noDataNow
+                return nil
+            }
+            fed = true
+            st.pointee = .haveData
+            return cb
+        }
+        if status == .error || err != nil {
+            errors += 1
+            if errors >= 8 { failed = true }
+            return nil
+        }
+        let n = Int(out.frameLength)
+        guard n > 0, let ch = out.floatChannelData?[0] else { return nil }
+        var sum: Float = 0
+        for i in 0..<n { sum += ch[i] * ch[i] }
+        decoded += 1
+        let rms = sqrt(sum / Float(n))
+        return 20 * log10(Double(max(rms, 1e-6)))
+    }
 }

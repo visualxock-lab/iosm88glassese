@@ -37,6 +37,10 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     @Published var capturingNow = false         // 화면 버튼 잠금용
     @Published var voiceStage: VoiceStage = .idle
     @Published var lastQuestion = ""
+    @Published var memoryTurns = 0
+    @Published var followUp: Bool {
+        didSet { UserDefaults.standard.set(followUp, forKey: "glassesFollowUp") }
+    }
     @Published var streaming = false            // 안경 카메라 라이브용 연속 촬영 중
     @Published var frameSeconds: Double?        // 사진 한 장에 걸린 시간
     @Published var lastFrameAt: Date?
@@ -103,6 +107,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         _autoConnect = Published(initialValue: d.bool(forKey: "glassesAuto"))
         let pp = d.integer(forKey: "glassesPhotoParam")
         _photoParam = Published(initialValue: (1...3).contains(pp) ? pp : 1)
+        _followUp = Published(initialValue: d.object(forKey: "glassesFollowUp") as? Bool ?? true)
         super.init()
         central = CBCentralManager(delegate: self, queue: .main)
         NotificationCenter.default.addObserver(forName: .m88AudioIdle, object: nil, queue: .main) { [weak self] _ in
@@ -628,9 +633,19 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var quietSince: Date?
     private var questionOgg: Data?
     private var lastSizeLog = Date.distantPast
+    private var meter = OpusLevelMeter()
+    private var levels: [(Date, Double)] = []      // 말 끝 판단용 (소리 크기 dB)
+    private var noiseDb: Double?
+    private var isFollowUp = false                 // 답한 뒤 이어서 듣는 중
+    // 대화 기억 (최근 6턴, 10분 지나면 새 대화)
+    private var history: [[String: Any]] = []
+    private var lastTurnAt = Date.distantPast
+    private var turnPhoto: Data?
 
     /// AI 버튼 또는 화면 버튼
-    func startVoice() {
+    func startVoice() { startVoice(followUp: false) }
+
+    private func startVoice(followUp: Bool) {
         guard ready, !capturing, !streaming, voiceStage == .idle else {
             note("지금은 질문을 시작할 수 없어요 (\(voiceStage.rawValue))")
             return
@@ -642,9 +657,14 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         voiceStage = .starting
         voiceFrames = []
         frameSizes = []
+        levels = []
+        noiseDb = nil
+        meter = OpusLevelMeter()
         speechSeen = false
         quietSince = nil
-        busy = "🎙 마이크 준비 중"
+        turnPhoto = nil
+        isFollowUp = followUp
+        busy = followUp ? "🎙 이어서 질문하세요 (5초)" : "🎙 마이크 준비 중"
         beginBackground()
         note("질문 시작: 01 → (1초) → 08 01")
         // 공식 앱 순서: 01 → 응답 후 1초 → 08 01(마이크 켜기)
@@ -658,7 +678,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
                     guard ok2 else { self.voiceFail("마이크 켜기 실패"); return }
                     self.voiceStage = .recording
                     self.voiceStartedAt = Date()
-                    self.busy = "🎙 듣는 중 · 말이 끝나면 저절로 멈춰요"
+                    if !self.isFollowUp { self.busy = "🎙 듣는 중 · 말이 끝나면 저절로 멈춰요" }
                     self.note("마이크 켜짐 · 말하세요")
                     self.watchRecording(token)
                 }
@@ -684,48 +704,83 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         for f in fs {
             voiceFrames.append(f)
             frameSizes.append((now, f.count))
+            if let db = meter.level(f) { levels.append((now, db)) }
         }
         if now.timeIntervalSince(lastSizeLog) > 1 {
             lastSizeLog = now
             let recent = frameSizes.suffix(25).map { $0.1 }
-            if let mn = recent.min(), let mx = recent.max() {
-                note("음성 \(voiceFrames.count)프레임 · 최근 크기 \(mn)~\(mx)B")
-            }
+            var line = "음성 \(voiceFrames.count)프레임"
+            if let mn = recent.min(), let mx = recent.max() { line += " · 크기 \(mn)~\(mx)B" }
+            if let last = levels.last { line += String(format: " · 소리 %.0fdB", last.1) }
+            if let n = noiseDb { line += String(format: " (주변 %.0fdB)", n) }
+            if meter.failed { line += " · 소리 풀기 실패(크기로 판단)" }
+            note(line)
         }
     }
 
-    /// 말 끝 판단: Opus는 조용하면 프레임이 작아짐. 크기 변화가 없으면(고정 비트레이트) 버튼·시간으로만 끝냄
+    /// 말 끝 판단: 안경 음성을 풀어서 소리 크기로 판단 (못 풀면 압축 크기로)
     private func watchRecording(_ token: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             guard let self = self, token == self.voiceToken, self.voiceStage == .recording else { return }
             let now = Date()
             let elapsed = now.timeIntervalSince(self.voiceStartedAt)
             if elapsed > 15 { self.stopRecording(reason: "15초 제한"); return }
-            let sizes = self.frameSizes.map { $0.1 }
-            if sizes.count >= 25 {
-                let sorted = sizes.sorted()
-                let floor = sorted[sorted.count / 10]                    // 조용할 때 크기 (하위 10%)
-                let peak = sorted[sorted.count * 9 / 10]                 // 말할 때 크기 (상위 10%)
-                let variable = peak >= floor + 8 && peak >= floor * 3 / 2
-                if variable {
-                    let threshold = floor + max(4, (peak - floor) / 3)
-                    let last = self.frameSizes.filter { now.timeIntervalSince($0.0) < 0.3 }.map { $0.1 }
-                    let loud = (last.max() ?? 0) > threshold
-                    if loud {
-                        self.speechSeen = true
-                        self.quietSince = nil
-                    } else if self.speechSeen {
+            let quietNeeded = 0.7
+            var decided = false
+
+            if !self.meter.failed && self.levels.count >= 10 {
+                decided = true
+                // 주변 소리: 말하기 전 첫 0.3초, 이후엔 조용한 구간으로 천천히 따라감
+                let dbs = self.levels.map { $0.1 }
+                if self.noiseDb == nil {
+                    let early = Array(dbs.prefix(15)).sorted()
+                    self.noiseDb = early[early.count / 2]
+                }
+                let noise = self.noiseDb ?? -60
+                let recent = self.levels.filter { now.timeIntervalSince($0.0) < 0.15 }.map { $0.1 }
+                let cur = recent.max() ?? -90
+                let loud = cur > max(noise + 12, -48)
+                if loud {
+                    self.speechSeen = true
+                    self.quietSince = nil
+                } else {
+                    if !self.speechSeen { self.noiseDb = noise * 0.9 + cur * 0.1 }
+                    if self.speechSeen {
                         if self.quietSince == nil { self.quietSince = now }
-                        if let q = self.quietSince, now.timeIntervalSince(q) > 1.2 {
+                        if let q = self.quietSince, now.timeIntervalSince(q) > quietNeeded {
                             self.stopRecording(reason: "말 끝남")
                             return
                         }
                     }
                 }
-                if !self.speechSeen && elapsed > 7 && variable {
-                    self.stopRecording(reason: "말소리 없음")
-                    return
+            } else {
+                let sizes = self.frameSizes.map { $0.1 }
+                if sizes.count >= 25 {
+                    let sorted = sizes.sorted()
+                    let floor = sorted[sorted.count / 10]
+                    let peak = sorted[sorted.count * 9 / 10]
+                    if peak >= floor + 8 && peak >= floor * 3 / 2 {
+                        decided = true
+                        let threshold = floor + max(4, (peak - floor) / 3)
+                        let last = self.frameSizes.filter { now.timeIntervalSince($0.0) < 0.2 }.map { $0.1 }
+                        if (last.max() ?? 0) > threshold {
+                            self.speechSeen = true
+                            self.quietSince = nil
+                        } else if self.speechSeen {
+                            if self.quietSince == nil { self.quietSince = now }
+                            if let q = self.quietSince, now.timeIntervalSince(q) > quietNeeded {
+                                self.stopRecording(reason: "말 끝남(크기)")
+                                return
+                            }
+                        }
+                    }
                 }
+            }
+            // 말을 안 하면: 이어서 듣기는 5초, 처음 질문은 7초
+            let noSpeechLimit = self.isFollowUp ? 5.0 : 7.0
+            if decided && !self.speechSeen && elapsed > noSpeechLimit {
+                self.stopRecording(reason: "말소리 없음")
+                return
             }
             if self.voiceFrames.isEmpty && elapsed > 4 {
                 self.voiceFail("안경 마이크 소리가 안 와요")
@@ -743,7 +798,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         voiceStage = .stopping
         let token = voiceToken
         note("녹음 끝 (\(reason)) · \(voiceFrames.count)프레임")
-        busy = "🤔 생각 중"
+        busy = (isFollowUp && !speechSeen) ? "" : "🤔 생각 중"
         write(chCmd, command(8, 0)) { [weak self] _ in
             guard let self = self, token == self.voiceToken else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.askGemini(token) }
@@ -752,9 +807,18 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     private func askGemini(_ token: Int) {
         guard token == voiceToken, voiceStage == .stopping else { return }
+        if isFollowUp && !speechSeen {
+            endConversationQuietly("이어서 질문 없음")
+            return
+        }
         guard voiceFrames.count >= 10, let settings = settings else {
             voiceFail("질문이 너무 짧아요")
             return
+        }
+        if Date().timeIntervalSince(lastTurnAt) > 600 && !history.isEmpty {
+            history = []
+            memoryTurns = 0
+            note("10분이 지나서 새 대화로 시작")
         }
         voiceStage = .thinking
         let ogg = OggOpusWriter.make(packets: voiceFrames)
@@ -765,12 +829,13 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         첨부 음성은 스마트 안경을 쓴 사용자의 질문이야. 한국어로 받아쓰고 답해.
         눈앞의 물체·글자·장면을 봐야만 답할 수 있으면 capture를 true로 하고 answer는 비워 둬. 그 밖의 질문은 capture를 false로 하고 바로 답해.
         음성이 불분명하면 다시 말해 달라고 답해.
+        앞에 나온 대화(있다면)는 이 사용자와 방금 나눈 대화야. '그거', '아까 그 메뉴', '두 번째 거'처럼 앞 내용을 가리키면 이어서 답해. 앞 대화에 있던 사진으로 답할 수 있으면 capture는 false로 해.
         반드시 JSON 하나만 출력: {"question":"받아쓴 질문","capture":false,"answer":"답"}
         \(settings.extraInstruction())
         \(AppSettings.speechRule)
         """
         let audio: [String: Any] = ["inline_data": ["mime_type": "audio/ogg", "data": ogg.base64EncodedString()]]
-        let contents: [[String: Any]] = [["role": "user", "parts": [audio, ["text": prompt]]]]
+        let contents: [[String: Any]] = history + [["role": "user", "parts": [audio, ["text": prompt]]]]
         let key = settings.apiKey, model = settings.model
         Task { @MainActor in
             do {
@@ -797,6 +862,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private func voicePhoto(_ jpeg: Data) {
         guard voiceStage == .looking, let settings = settings, let ogg = questionOgg else { return }
         let token = voiceToken
+        turnPhoto = jpeg
         busy = "🤔 사진 보고 생각 중"
         let prompt = "첨부한 음성 질문에 대해, 함께 첨부한 안경 카메라 사진을 근거로 한국어로 답해.\n" + GlassesLink.lowResNote + "\n" + settings.extraInstruction() + "\n" + AppSettings.speechRule
         let parts: [[String: Any]] = [
@@ -807,7 +873,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         let key = settings.apiKey, model = settings.model
         Task { @MainActor in
             do {
-                let ans = try await GeminiClient.generate(apiKey: key, model: model, contents: [["role": "user", "parts": parts]])
+                let ans = try await GeminiClient.generate(apiKey: key, model: model, contents: self.history + [["role": "user", "parts": parts]])
                 guard token == self.voiceToken else { return }
                 self.voiceFinish(ans, question: self.lastQuestion)
             } catch {
@@ -825,19 +891,66 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private func voiceFinish(_ answer: String, question: String) {
         voiceStage = .answering
         lastAnswer = answer
+        remember(question: question, photo: turnPhoto, answer: answer)
         note("답: \(answer.prefix(60))")
         TripLog.shared.add(kind: .camera, title: question.isEmpty ? String(answer.prefix(40)) : question,
                            text: "안경 질문: \(question)\n답: \(answer)")
         say(answer)
     }
 
+    private var voiceFailed = false
+
     private func voiceFail(_ why: String) {
         note("질문 실패: \(why)")
+        voiceFailed = true
         let wasRecording = voiceStage == .recording || voiceStage == .starting
         voiceToken += 1
         voiceStage = .answering
         if wasRecording { write(chCmd, command(8, 0)) { _ in } }
         say(why.hasPrefix("Gemini") ? "답을 받지 못했어요." : why + ".")
+    }
+
+    private func remember(question: String, photo: Data?, answer: String) {
+        var userParts: [[String: Any]] = [["text": "(사용자 음성 질문) " + (question.isEmpty ? "(받아쓰기 없음)" : question)]]
+        if let p = photo {
+            userParts.append(["inline_data": ["mime_type": "image/jpeg", "data": p.base64EncodedString()]])
+        }
+        history.append(["role": "user", "parts": userParts])
+        history.append(["role": "model", "parts": [["text": answer]]])
+        if history.count > 12 { history.removeFirst(history.count - 12) }
+        // 사진은 최근 2장만 남김 (보내는 양 줄이기)
+        var photos = 0
+        for i in stride(from: history.count - 1, through: 0, by: -1) {
+            guard var parts = history[i]["parts"] as? [[String: Any]] else { continue }
+            if parts.contains(where: { $0["inline_data"] != nil }) {
+                photos += 1
+                if photos > 2 {
+                    parts.removeAll { $0["inline_data"] != nil }
+                    parts.append(["text": "(이때 찍은 사진은 생략)"])
+                    history[i]["parts"] = parts
+                }
+            }
+        }
+        lastTurnAt = Date()
+        memoryTurns = history.count / 2
+    }
+
+    /// 대화 기억 지우기
+    func resetConversation() {
+        history = []
+        memoryTurns = 0
+        lastTurnAt = .distantPast
+        note("대화 기억 지움")
+    }
+
+    private func endConversationQuietly(_ why: String) {
+        note(why + " → 대화 대기 끝")
+        voiceToken += 1
+        voiceStage = .idle
+        busy = ""
+        isFollowUp = false
+        endAISession()
+        endBackground()
     }
 
     /// {"question","capture","answer"} 읽기 (코드블록이 섞여 와도)
@@ -928,7 +1041,17 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         guard endAfterSpeech else { return }
         endAfterSpeech = false
         busy = ""
+        let wasVoiceAnswer = voiceStage == .answering && !voiceFailed
         if voiceStage == .answering { voiceStage = .idle; voiceToken += 1 }
+        voiceFailed = false
+        if wasVoiceAnswer && followUp && ready {
+            // 버튼 없이 이어서 질문 받기 (5초 안에 말이 없으면 끝)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self = self, self.voiceStage == .idle else { return }
+                self.startVoice(followUp: true)
+            }
+            return
+        }
         endAISession()   // 공식 앱처럼 답을 다 읽으면 05로 AI 세션 종료
         endBackground()
     }
@@ -1068,6 +1191,15 @@ struct GlassesLinkView: View {
                     if link.voiceStage == .recording { link.finishQuestion() } else { link.startVoice() }
                 }
                 .disabled(!link.ready || link.streaming || (link.voiceStage != .idle && link.voiceStage != .recording))
+                Toggle("답한 뒤 이어서 듣기 (5초)", isOn: $link.followUp)
+                HStack {
+                    Text("대화 기억 \(link.memoryTurns)턴 (10분 지나면 새 대화)")
+                        .font(.caption).foregroundColor(.secondary)
+                    Spacer()
+                    Button("기억 지우기") { link.resetConversation() }
+                        .font(.caption)
+                        .disabled(link.memoryTurns == 0)
+                }
                 Button("📷 지금 안경으로 찍어 보기 (시험)") { link.capture() }
                     .disabled(!link.ready || link.streaming || link.capturingNow)
             }
