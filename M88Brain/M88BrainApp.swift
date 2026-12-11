@@ -22,6 +22,7 @@ struct M88BrainApp: App {
                 .onAppear {
                     Task { await ExchangeRates.refresh(settings.travelCurrency) }
                     coach.attach(live: live, settings: settings)
+                    GlassesLink.shared.attach(settings: settings, speaker: speaker, live: live)
                     tap.attach(live: live)
                     tap.onToggle = {
                         if live.isRunning {

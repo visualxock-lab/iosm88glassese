@@ -1,0 +1,685 @@
+import Foundation
+import CoreBluetooth
+import SwiftUI
+import UIKit
+
+/// HJT(57FF) 계열 안경 제어 (실험)
+/// - 57FF: 33F5 = 명령 쓰기, 33F6 = 알림(AI 버튼 · 사진 조각 · 음성 조각)
+/// - 56FF: 33F3 = 초기화 쓰기, 33F4 = 초기화 알림
+/// 명령·순서·대기 시간은 DRLEE 앱(공식 앱 동작 재현)과 같게 맞춤.
+/// FEF5 등 다른 서비스(펌웨어 업데이트용)는 절대 건드리지 않음.
+final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    static let shared = GlassesLink()
+
+    enum ButtonAction: String, CaseIterable, Identifiable {
+        case photo = "photo"
+        case interpret = "interpret"
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .photo: return "안경 카메라로 찍어서 번역"
+            case .interpret: return "통역 일시정지 · 재개"
+            }
+        }
+    }
+
+    @Published var state = "연결 안 됨"
+    @Published var ready = false
+    @Published var busy = ""                 // 촬영 중 / 생각 중 / 읽는 중
+    @Published var progress = ""
+    @Published var lastImage: UIImage?
+    @Published var lastAnswer = ""
+    @Published var log: [String] = []
+    @Published var buttonAction: ButtonAction {
+        didSet { UserDefaults.standard.set(buttonAction.rawValue, forKey: "glassesButton") }
+    }
+    @Published var autoConnect: Bool {
+        didSet { UserDefaults.standard.set(autoConnect, forKey: "glassesAuto") }
+    }
+
+    // UUID
+    private let svcMain = CBUUID(string: "57FF")
+    private let svcInit = CBUUID(string: "56FF")
+    private let chCmd = CBUUID(string: "33F5")
+    private let chEvent = CBUUID(string: "33F6")
+    private let chInitW = CBUUID(string: "33F3")
+    private let chInitN = CBUUID(string: "33F4")
+
+    private var central: CBCentralManager!
+    private var peripheral: CBPeripheral?
+    private var chars: [CBUUID: CBCharacteristic] = [:]
+    private var subscribed: Set<CBUUID> = []
+    private var wantConnected = false
+    private var scanning = false
+
+    // 초기화 (공식 앱과 같은 순서·대기 시간)
+    private let initCodes = [11, 1, 12, 33, 72, 11, 11, 12, 72]
+    private let initDelays: [Double] = [0.032, 0.070, 0.180, 0.400, 0.055, 1.700, 0.400, 0.600, 2.100]
+    private var initializing = false
+    private var initIndex = 0
+
+    // 쓰기 (한 번에 하나)
+    private var writeDone: ((Bool) -> Void)?
+    private var writeToken = 0
+
+    // 촬영
+    private var capturing = false
+    private var captureToken = 0
+    private var photo = PhotoAssembler()
+    private var lastPhotoPacketLog = Date.distantPast
+    private var voicePackets = 0
+    private var endAfterSpeech = false
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+
+    // 앱의 다른 부분
+    private weak var settings: AppSettings?
+    private weak var speaker: Speaker?
+    private weak var live: LiveTranslator?
+
+    override init() {
+        let d = UserDefaults.standard
+        _buttonAction = Published(initialValue: ButtonAction(rawValue: d.string(forKey: "glassesButton") ?? "") ?? .photo)
+        _autoConnect = Published(initialValue: d.bool(forKey: "glassesAuto"))
+        super.init()
+        central = CBCentralManager(delegate: self, queue: .main)
+        NotificationCenter.default.addObserver(forName: .m88AudioIdle, object: nil, queue: .main) { [weak self] _ in
+            self?.speechFinished()
+        }
+    }
+
+    func attach(settings: AppSettings, speaker: Speaker, live: LiveTranslator) {
+        self.settings = settings
+        self.speaker = speaker
+        self.live = live
+    }
+
+    // MARK: - 기록
+
+    private func note(_ s: String) {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        log.insert("\(f.string(from: Date())) \(s)", at: 0)
+        if log.count > 300 { log.removeLast(log.count - 300) }
+    }
+
+    static func hex(_ d: Data, max: Int = 24) -> String {
+        let s = d.prefix(max).map { String(format: "%02X", $0) }.joined(separator: " ")
+        return d.count > max ? s + " …" : s
+    }
+
+    // MARK: - 연결
+
+    func connect() {
+        wantConnected = true
+        guard central.state == .poweredOn else {
+            state = "블루투스가 켜지면 연결할게요"
+            return
+        }
+        if let p = peripheral, p.state == .connected || p.state == .connecting { return }
+
+        // 1) 전에 연결했던 안경
+        if let s = UserDefaults.standard.string(forKey: "glassesID"), let id = UUID(uuidString: s),
+           let p = central.retrievePeripherals(withIdentifiers: [id]).first {
+            note("저장된 안경으로 연결: \(p.name ?? s)")
+            open(p)
+            return
+        }
+        // 2) 이미 아이폰에 붙어 있는 안경
+        if let p = central.retrieveConnectedPeripherals(withServices: [svcMain]).first {
+            note("이미 연결된 안경 사용: \(p.name ?? "")")
+            open(p)
+            return
+        }
+        // 3) 검색
+        state = "안경 찾는 중... (Genimiro 앱은 완전히 꺼 주세요)"
+        scanning = true
+        central.scanForPeripherals(withServices: nil, options: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            guard let self = self, self.scanning else { return }
+            self.central.stopScan()
+            self.scanning = false
+            if self.peripheral == nil { self.state = "안경을 못 찾았어요. 안경을 켜고 Genimiro 앱을 끈 뒤 다시 해 보세요." }
+        }
+    }
+
+    func disconnect() {
+        wantConnected = false
+        if scanning { central.stopScan(); scanning = false }
+        if let p = peripheral { central.cancelPeripheralConnection(p) }
+        resetSession()
+        ready = false
+        state = "연결 끊음"
+    }
+
+    /// 저장된 안경을 잊고 새로 찾기
+    func forget() {
+        disconnect()
+        UserDefaults.standard.removeObject(forKey: "glassesID")
+        peripheral = nil
+        note("저장된 안경 지움")
+    }
+
+    private func open(_ p: CBPeripheral) {
+        if scanning { central.stopScan(); scanning = false }
+        peripheral = p
+        p.delegate = self
+        state = "연결 중... \(p.name ?? "")"
+        central.connect(p, options: nil)
+    }
+
+    private func resetSession() {
+        chars = [:]
+        subscribed = []
+        initializing = false
+        capturing = false
+        writeDone = nil
+        photo.reset()
+        busy = ""
+        progress = ""
+    }
+
+    // MARK: - CBCentralManagerDelegate
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        switch central.state {
+        case .poweredOn:
+            if wantConnected || autoConnect { connect() }
+        case .poweredOff:
+            state = "블루투스가 꺼져 있어요"
+            ready = false
+        case .unauthorized:
+            state = "블루투스 권한이 없어요 (설정 > M88 Brain)"
+        default:
+            break
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
+                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? p.name ?? ""
+        var uuids = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
+        uuids += (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID]) ?? []
+        guard uuids.contains(svcMain) || name.uppercased().hasPrefix("M88") else { return }
+        note("발견: \(name) (\(RSSI) dBm)")
+        open(p)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
+        guard p == peripheral else { return }
+        UserDefaults.standard.set(p.identifier.uuidString, forKey: "glassesID")
+        resetSession()
+        state = "연결됨 · 서비스 확인 중"
+        note("BLE 연결됨 · 쓰기 최대 \(p.maximumWriteValueLength(for: .withResponse))B")
+        p.discoverServices([svcMain, svcInit])
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        guard p == peripheral else { return }
+        state = "연결 실패: \(error?.localizedDescription ?? "")"
+        note(state)
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        guard p == peripheral else { return }
+        ready = false
+        resetSession()
+        note("연결 끊김" + (error.map { ": \($0.localizedDescription)" } ?? ""))
+        if wantConnected || autoConnect {
+            state = "연결 끊김 · 다시 연결 기다리는 중"
+            central.connect(p, options: nil)   // 안경이 다시 켜지면 저절로 붙음 (백그라운드에서도)
+        } else {
+            state = "연결 끊김"
+        }
+    }
+
+    // MARK: - CBPeripheralDelegate
+
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        let list = p.services ?? []
+        note("서비스: " + list.map { $0.uuid.uuidString }.joined(separator: ", "))
+        guard list.contains(where: { $0.uuid == svcMain }) else {
+            state = "HJT(57FF) 계열 안경이 아니에요"
+            return
+        }
+        for s in list {
+            if s.uuid == svcMain { p.discoverCharacteristics([chCmd, chEvent], for: s) }
+            if s.uuid == svcInit { p.discoverCharacteristics([chInitW, chInitN], for: s) }
+        }
+    }
+
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        for c in service.characteristics ?? [] { chars[c.uuid] = c }
+        let need = [chCmd, chEvent, chInitW, chInitN]
+        guard need.allSatisfy({ chars[$0] != nil }) else { return }
+        note("필요한 특성 4개 확인 → 초기화 시작")
+        beginInit()
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
+        if let e = error {
+            note("구독 실패 \(c.uuid.uuidString): \(e.localizedDescription)")
+            state = "구독 실패"
+            return
+        }
+        subscribed.insert(c.uuid)
+        note("구독 \(c.uuid.uuidString)")
+        if c.uuid == chInitN && initializing {
+            nextInit()
+        } else if c.uuid == chEvent {
+            initializing = false
+            ready = true
+            state = "✓ 안경 준비 완료 · AI 버튼을 눌러 보세요"
+            note("초기화 완료")
+        }
+    }
+
+    func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
+        let ok = error == nil
+        note("TX 결과 \(c.uuid.uuidString): " + (ok ? "OK" : (error?.localizedDescription ?? "실패")))
+        let done = writeDone
+        writeDone = nil
+        done?(ok)
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+        guard let v = c.value else { return }
+        if c.uuid == chEvent {
+            handleEvent(v)
+        } else {
+            note("RX \(c.uuid.uuidString) (\(v.count)B) \(GlassesLink.hex(v))")
+        }
+    }
+
+    // MARK: - 초기화
+
+    private func beginInit() {
+        initializing = true
+        initIndex = 0
+        state = "초기화 중..."
+        guard let p = peripheral, let n = chars[chInitN] else { return }
+        p.setNotifyValue(true, for: n)   // → nextInit
+    }
+
+    private func initData(_ code: Int) -> Data {
+        var b = [UInt8](repeating: 0, count: 20)
+        b[0] = UInt8(code)
+        if code == 1 {
+            // 현재 시각(현지 시간 기준 초)과 시간대
+            let off = TimeZone.current.secondsFromGMT()
+            let t = UInt32(truncatingIfNeeded: Int(Date().timeIntervalSince1970) + off)
+            for i in 0..<4 { b[i + 1] = UInt8((t >> (8 * UInt32(i))) & 0xFF) }
+            b[5] = UInt8(truncatingIfNeeded: off / 3600)
+        }
+        if code == 33 { b[1] = 107; b[2] = 111; b[3] = 45 }       // "ko-"
+        if code == 72 {
+            let a = Array("01 02 03 04 05 06 ".utf8)
+            for (i, x) in a.enumerated() where i + 1 < 20 { b[i + 1] = x }
+        }
+        return Data(b)
+    }
+
+    private func nextInit() {
+        guard initializing else { return }
+        if initIndex >= initCodes.count {
+            guard let p = peripheral, let e = chars[chEvent] else { return }
+            p.setNotifyValue(true, for: e)   // → 준비 완료
+            return
+        }
+        let i = initIndex
+        initIndex += 1
+        write(chInitW, initData(initCodes[i])) { [weak self] ok in
+            guard let self = self, self.initializing else { return }
+            guard ok else {
+                self.initializing = false
+                self.state = "초기화 실패 (기록을 확인하세요)"
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + self.initDelays[i]) { self.nextInit() }
+        }
+    }
+
+    // MARK: - 쓰기
+
+    private func command(_ a: Int, _ b: Int) -> Data {
+        var d = [UInt8](repeating: 0, count: 20)
+        d[0] = UInt8(a)
+        d[2] = 1; d[4] = 1; d[6] = 1
+        d[8] = UInt8(b)
+        return Data(d)
+    }
+
+    private func write(_ uuid: CBUUID, _ data: Data, done: @escaping (Bool) -> Void) {
+        guard let p = peripheral, p.state == .connected, let c = chars[uuid] else {
+            note("쓰기 불가: \(uuid.uuidString) 없음")
+            done(false)
+            return
+        }
+        if writeDone != nil { note("이전 쓰기 응답 대기 중이었음 → 덮어씀") }
+        writeToken += 1
+        let token = writeToken
+        writeDone = done
+        note("TX \(uuid.uuidString) \(GlassesLink.hex(data, max: 20))")
+        p.writeValue(data, for: c, type: .withResponse)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self = self, self.writeToken == token, let d = self.writeDone else { return }
+            self.writeDone = nil
+            self.note("쓰기 응답 시간 초과")
+            d(false)
+        }
+    }
+
+    // MARK: - 안경에서 온 신호
+
+    private func handleEvent(_ v: Data) {
+        let b = [UInt8](v)
+        if b == [1, 0, 1, 0, 1, 0, 1, 0, 1] {
+            note("AI 버튼 (AI ON)")
+            buttonPressed()
+            return
+        }
+        if b == [1, 0, 1, 0, 1, 0, 1, 0, 0] {
+            note("AI OFF")
+            return
+        }
+        if b.count >= 8 {
+            let type = Int(b[0]) | (Int(b[1]) << 8)
+            if type == 3 { photoPacket(v); return }
+            if type == 2 {
+                voicePackets += 1
+                if voicePackets % 50 == 1 { note("음성 조각 수신 (\(voicePackets)개, 아직 사용 안 함)") }
+                return
+            }
+        }
+        note("RX 33F6 (\(v.count)B) \(GlassesLink.hex(v))")
+    }
+
+    private func buttonPressed() {
+        switch buttonAction {
+        case .photo:
+            capture()
+        case .interpret:
+            toggleInterpret()
+            // 안경의 AI 세션은 바로 닫음 (통역은 폰 마이크로)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.endAISession() }
+        }
+    }
+
+    private func toggleInterpret() {
+        guard let live = live, let settings = settings else { return }
+        if live.isRunning {
+            if live.isPaused { live.resume() } else { live.pause() }
+            note(live.isPaused ? "통역 일시정지" : "통역 재개")
+        } else if UIApplication.shared.applicationState == .active {
+            let d = UserDefaults.standard
+            live.start(apiKey: settings.apiKey, model: settings.liveModel,
+                       lang: d.string(forKey: "liveLang") ?? "ko",
+                       mic: LiveTranslator.MicSource(rawValue: d.string(forKey: "liveMic") ?? "") ?? .phone,
+                       toSpeaker: d.bool(forKey: "liveToSpeaker"))
+            note("통역 시작")
+        } else {
+            note("화면이 꺼져 있어 통역을 새로 시작할 수 없어요 (켜진 상태에서 시작해 두면 일시정지·재개는 돼요)")
+        }
+    }
+
+    private func endAISession() {
+        guard ready else { return }
+        write(chCmd, command(5, 0)) { _ in }
+    }
+
+    // MARK: - 촬영
+
+    /// 안경 카메라로 한 장 찍어서 번역 (AI 버튼 또는 화면의 시험 버튼)
+    func capture() {
+        guard ready, !capturing else {
+            note(capturing ? "이미 촬영 중" : "안경이 준비되지 않았어요")
+            return
+        }
+        capturing = true
+        captureToken += 1
+        let token = captureToken
+        photo.reset()
+        busy = "📷 촬영 중"
+        progress = ""
+        beginBackground()
+        // 01 → (응답 후 0.5초) → 04 : 공식 앱 순서
+        write(chCmd, command(1, 2)) { [weak self] ok in
+            guard let self = self, token == self.captureToken else { return }
+            guard ok else { self.captureFailed("촬영 준비 명령 실패"); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard token == self.captureToken, self.capturing else { return }
+                self.write(self.chCmd, self.command(4, 1)) { ok2 in
+                    if !ok2 { self.captureFailed("촬영 명령 실패") }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self = self, token == self.captureToken, self.capturing else { return }
+            self.captureFailed("사진이 30초 안에 오지 않았어요")
+        }
+    }
+
+    private func photoPacket(_ v: Data) {
+        do {
+            if let jpeg = try photo.accept(v) {
+                capturing = false
+                captureToken += 1
+                progress = "사진 \(jpeg.count / 1024)KB"
+                note("사진 완료: \(jpeg.count)B")
+                guard let img = UIImage(data: jpeg) else { captureFailed("사진을 열 수 없어요"); return }
+                note("해상도 \(Int(img.size.width))x\(Int(img.size.height))")
+                lastImage = img
+                analyze(jpeg)
+            } else {
+                progress = "사진 받는 중 \(photo.count)/\(photo.total)"
+                if Date().timeIntervalSince(lastPhotoPacketLog) > 1 {
+                    lastPhotoPacketLog = Date()
+                    note(progress)
+                }
+            }
+        } catch {
+            note("사진 조각 오류: \(error.localizedDescription)")
+            photo.reset()
+        }
+    }
+
+    private func captureFailed(_ why: String) {
+        capturing = false
+        captureToken += 1
+        busy = ""
+        note("촬영 실패: \(why)")
+        progress = why
+        say("사진을 받지 못했어요.")
+    }
+
+    private func analyze(_ jpeg: Data) {
+        guard let settings = settings else { return }
+        busy = "🤔 번역 중"
+        let prompt = settings.photoPrompt + "\n" + settings.extraInstruction() + "\n" + AppSettings.speechRule
+        let key = settings.apiKey
+        let model = settings.model
+        // 메모리·전송량을 줄이려고 긴 변을 1600px로
+        let data = GlassesLink.shrink(jpeg, maxSide: 1600)
+        Task { @MainActor in
+            do {
+                let ans = try await GeminiClient.generate(apiKey: key, model: model, prompt: prompt, jpeg: data)
+                self.lastAnswer = ans
+                self.note("답: \(ans.prefix(60))")
+                TripLog.shared.add(kind: .photo, title: String(ans.prefix(40)), text: "안경 카메라\n\(ans)")
+                self.say(ans)
+            } catch {
+                self.lastAnswer = "오류: \(error.localizedDescription)"
+                self.note(self.lastAnswer)
+                self.say("번역하지 못했어요.")
+            }
+        }
+    }
+
+    private func say(_ text: String) {
+        busy = "🔊 읽는 중"
+        endAfterSpeech = true
+        if let live = live, live.isRunning {
+            // 통역 중이면 통역 소리 흐름에 끼워서 읽음 (오디오 설정을 건드리지 않게)
+            live.speakAside(text, language: "ko-KR")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.speechFinished() }
+        } else if let sp = speaker {
+            sp.speak(text, rate: settings?.speechRate ?? 0.5)
+        } else {
+            speechFinished()
+        }
+    }
+
+    private func speechFinished() {
+        guard endAfterSpeech else { return }
+        endAfterSpeech = false
+        busy = ""
+        endAISession()   // 공식 앱처럼 답을 다 읽으면 05로 AI 세션 종료
+        endBackground()
+    }
+
+    // MARK: - 백그라운드에서 끝까지 처리
+
+    private func beginBackground() {
+        endBackground()
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "glasses") { [weak self] in
+            self?.endBackground()
+        }
+    }
+
+    private func endBackground() {
+        if bgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTask)
+            bgTask = .invalid
+        }
+    }
+
+    static func shrink(_ jpeg: Data, maxSide: CGFloat) -> Data {
+        guard let img = UIImage(data: jpeg) else { return jpeg }
+        let m = max(img.size.width, img.size.height)
+        guard m > maxSide else { return jpeg }
+        let s = maxSide / m
+        let size = CGSize(width: img.size.width * s, height: img.size.height * s)
+        let r = UIGraphicsImageRenderer(size: size)
+        let out = r.image { _ in img.draw(in: CGRect(origin: .zero, size: size)) }
+        return out.jpegData(compressionQuality: 0.85) ?? jpeg
+    }
+}
+
+// MARK: - 사진 조각 맞추기 (헤더: 종류=3, 전체 수, 번호, 길이 · 각 2바이트)
+
+struct PhotoAssembler {
+    private var parts: [Data?] = []
+    private(set) var count = 0
+    var total: Int { parts.count }
+
+    enum Failure: LocalizedError {
+        case bad(String)
+        var errorDescription: String? {
+            switch self {
+            case .bad(let s): return s
+            }
+        }
+    }
+
+    mutating func reset() {
+        parts = []
+        count = 0
+    }
+
+    private static func u16(_ b: [UInt8], _ i: Int) -> Int { Int(b[i]) | (Int(b[i + 1]) << 8) }
+
+    mutating func accept(_ v: Data) throws -> Data? {
+        let b = [UInt8](v)
+        guard b.count >= 8, PhotoAssembler.u16(b, 0) == 3 else { return nil }
+        let total = PhotoAssembler.u16(b, 2)
+        let index = PhotoAssembler.u16(b, 4)
+        let len = PhotoAssembler.u16(b, 6)
+        guard total >= 1, total <= 4096, index >= 1, index <= total, len >= 1, len <= b.count - 8 else {
+            throw Failure.bad("조각 머리말이 이상해요")
+        }
+        let chunk = Data(b[8..<(8 + len)])
+        if index == 1 && (len < 2 || b[8] != 0xFF || b[9] != 0xD8) {
+            throw Failure.bad("JPEG 시작 표시 없음")
+        }
+        if parts.isEmpty || (index == 1 && (count == parts.count || (parts[0] != nil && parts[0] != chunk))) {
+            parts = Array(repeating: nil, count: total)
+            count = 0
+        }
+        guard parts.count == total else { throw Failure.bad("전체 조각 수가 바뀌었어요") }
+        if let old = parts[index - 1] {
+            if old == chunk { return nil }
+            throw Failure.bad("같은 번호에 다른 조각")
+        }
+        parts[index - 1] = chunk
+        count += 1
+        guard count == total else { return nil }
+        var all = Data()
+        for p in parts { if let p = p { all.append(p) } }
+        // 끝 표시(FF D9)까지만
+        let a = [UInt8](all)
+        var end = -1
+        var i = a.count - 2
+        while i >= 0 {
+            if a[i] == 0xFF && a[i + 1] == 0xD9 { end = i + 2; break }
+            i -= 1
+        }
+        guard end > 0 else { throw Failure.bad("JPEG 끝 표시 없음") }
+        return all.prefix(end)
+    }
+}
+
+// MARK: - 화면
+
+struct GlassesLinkView: View {
+    @ObservedObject var link = GlassesLink.shared
+    @State private var copied = false
+
+    var body: some View {
+        List {
+            Section {
+                Text(link.state)
+                if !link.busy.isEmpty { Text(link.busy).foregroundColor(.blue) }
+                if !link.progress.isEmpty { Text(link.progress).font(.caption).foregroundColor(.secondary) }
+                if link.ready {
+                    Button("연결 끊기", role: .destructive) { link.disconnect() }
+                } else {
+                    Button("안경 연결하기") { link.connect() }
+                }
+                Toggle("앱을 켜면 자동 연결", isOn: $link.autoConnect)
+            } footer: {
+                Text("먼저 Genimiro 앱을 완전히 종료하세요 (안경은 한 앱하고만 연결돼요). 안경 소리가 아이폰 블루투스 오디오로도 연결돼 있어야 답이 안경에서 들려요.")
+            }
+
+            Section("AI 버튼을 누르면") {
+                Picker("동작", selection: $link.buttonAction) {
+                    ForEach(GlassesLink.ButtonAction.allCases) { a in Text(a.title).tag(a) }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+                Button("📷 지금 안경으로 찍어 보기 (시험)") { link.capture() }
+                    .disabled(!link.ready)
+            }
+
+            if link.lastImage != nil || !link.lastAnswer.isEmpty {
+                Section("마지막 결과") {
+                    if let img = link.lastImage {
+                        Image(uiImage: img).resizable().scaledToFit().frame(maxHeight: 260)
+                    }
+                    if !link.lastAnswer.isEmpty { Text(link.lastAnswer) }
+                }
+            }
+
+            Section {
+                Button(copied ? "복사했어요" : "기록 전체 복사") {
+                    UIPasteboard.general.string = link.log.reversed().joined(separator: "\n")
+                    copied = true
+                }
+                ForEach(Array(link.log.prefix(150).enumerated()), id: \.offset) { _, line in
+                    Text(line).font(.system(.caption2, design: .monospaced))
+                }
+            } header: {
+                Text("기록 (안 될 때 복사해서 보내 주세요)")
+            }
+        }
+        .navigationTitle("안경 AI 버튼 (실험)")
+    }
+}

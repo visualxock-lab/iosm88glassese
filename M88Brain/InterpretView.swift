@@ -67,6 +67,11 @@ struct InterpretView: View {
                     Text(live.status)
                         .font(.footnote)
                         .foregroundColor(.secondary)
+                    if live.isRunning && !live.latency.isEmpty {
+                        Text(live.latency)
+                            .font(.caption)
+                            .foregroundColor(.blue)
+                    }
                     if !live.stats.isEmpty {
                         Text(live.stats)
                             .font(.caption)

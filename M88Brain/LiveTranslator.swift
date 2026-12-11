@@ -60,6 +60,17 @@ final class LiveTranslator: NSObject, ObservableObject {
     @Published var history: [Line] = []
     @Published var stats = ""
     @Published var isPaused = false
+    @Published var latency = ""      // 지연 측정 표시
+
+    // 지연 측정 (메인에서만 만짐)
+    private var speaking = false
+    private var awaitingSince: Date?           // 말이 끝난 시각 (아직 번역 음성이 안 옴)
+    private var firstAudioAfterVoice: Date?    // 마지막 말소리 뒤 처음 도착한 번역 음성
+    private var latencies: [Double] = []
+    private var netRTT: Double?
+    private var setupTime: Double?
+    private var connectStartedAt = Date()
+    private var secondsTick = 0
 
     // 오디오
     private var engine = AVAudioEngine()
@@ -215,6 +226,14 @@ final class LiveTranslator: NSObject, ObservableObject {
         restartTotal = 0
         restartPending = false
         isRunning = true
+        speaking = false
+        awaitingSince = nil
+        firstAudioAfterVoice = nil
+        latencies = []
+        netRTT = nil
+        setupTime = nil
+        secondsTick = 0
+        latency = ""
         q.async {
             self.sentBytes = 0
             self.receivedBytes = 0
@@ -244,6 +263,7 @@ final class LiveTranslator: NSObject, ObservableObject {
         if s.category != .playAndRecord || s.categoryOptions != opts || s.mode != .default {
             try s.setCategory(.playAndRecord, mode: .default, options: opts)
         }
+        try? s.setPreferredIOBufferDuration(0.02)   // 마이크 소리를 더 잘게 (지연 감소)
         try s.setActive(true)
         if mic == .phone, let builtIn = s.availableInputs?.first(where: { $0.portType == .builtInMic }) {
             try? s.setPreferredInput(builtIn)
@@ -275,7 +295,7 @@ final class LiveTranslator: NSObject, ObservableObject {
         }
         converter = conv
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 2048, format: inFormat) { [weak self] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in
             self?.handleMic(buffer)
         }
         engine.connect(player, to: engine.mainMixerNode, format: playFormat)
@@ -316,7 +336,7 @@ final class LiveTranslator: NSObject, ObservableObject {
             let lv = Double(min(1, sqrt(sum / Float(n)) * 8))
             DispatchQueue.main.async {
                 self.level = max(lv, self.level * 0.8)
-                if lv > 0.15 { self.lastVoice = Date() }
+                self.trackSpeech(lv)
             }
         }
 
@@ -363,6 +383,8 @@ final class LiveTranslator: NSObject, ObservableObject {
         }
         player.scheduleBuffer(buf, completionHandler: nil)
         q.async { self.receivedBytes += pcm.count }
+        let arrived = Date()
+        DispatchQueue.main.async { self.audioArrived(arrived) }
     }
 
     private func teardownEngine() {
@@ -499,6 +521,7 @@ final class LiveTranslator: NSObject, ObservableObject {
         player.scheduleBuffer(AudioCue.stop, completionHandler: nil)
         flush()
         stats = ""
+        awaitingSince = nil
         status = "일시정지 · 이어폰 탭이나 재개 버튼으로 다시 시작"
     }
 
@@ -515,6 +538,7 @@ final class LiveTranslator: NSObject, ObservableObject {
         generation += 1
         let gen = generation
         status = "연결 중... (\(model))"
+        connectStartedAt = Date()
 
         task?.cancel(with: .normalClosure, reason: nil)
         session?.invalidateAndCancel()
@@ -594,6 +618,8 @@ final class LiveTranslator: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard gen == self.generation else { return }
                 self.failures = 0
+                self.setupTime = Date().timeIntervalSince(self.connectStartedAt)
+                self.updateLatencyText()
                 self.status = "통역 중 · \(self.model)"
                 self.player.scheduleBuffer(AudioCue.start, completionHandler: nil)  // 시작 알림음
             }
@@ -650,16 +676,16 @@ final class LiveTranslator: NSObject, ObservableObject {
     private func startSendTimer() {
         sendTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: q)
-        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        timer.schedule(deadline: .now() + 0.04, repeating: 0.04)
         timer.setEventHandler { [weak self] in self?.sendPending() }
         sendTimer = timer
         timer.resume()
     }
 
-    /// q에서 호출: 100ms마다 모인 소리를 보냄
+    /// q에서 호출: 40ms마다 모인 소리를 보냄
     private func sendPending() {
         ticks += 1
-        if ticks % 10 == 0 {  // 1초마다 화면 표시 갱신
+        if ticks % 25 == 0 {  // 1초마다 화면 표시 갱신
             let sent = Double(sentBytes) / 32000.0       // 16kHz·16bit
             let recv = Double(receivedBytes) / 48000.0   // 24kHz·16bit
             let micSilent = Date().timeIntervalSince(lastMicData) > 3
@@ -668,6 +694,9 @@ final class LiveTranslator: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard self.isRunning else { return }
                 self.stats = text + (self.restartTotal > 0 ? " · 엔진 재시작 \(self.restartTotal)" : "")
+                self.secondsTick += 1
+                if self.secondsTick % 30 == 1 { self.probeNetwork() }   // 30초마다 네트워크 속도 확인
+                if let a = self.awaitingSince, Date().timeIntervalSince(a) > 8 { self.awaitingSince = nil }
                 // 엔진이 멈춰 있으면 다시 켬
                 if !self.engine.isRunning && Date().timeIntervalSince(self.lastAudioStart) > 1 {
                     self.scheduleRestart()
@@ -718,6 +747,87 @@ final class LiveTranslator: NSObject, ObservableObject {
             guard let self = self, !self.userStopped, gen == self.generation else { return }
             self.connect()
         }
+    }
+
+    // MARK: - 지연 측정
+
+    /// 메인: 마이크 소리 크기로 말 시작·끝을 판단
+    private func trackSpeech(_ lv: Double) {
+        let now = Date()
+        if lv > 0.15 {
+            lastVoice = now
+            firstAudioAfterVoice = nil
+            if !speaking {
+                speaking = true
+                awaitingSince = nil
+            }
+        } else if speaking && now.timeIntervalSince(lastVoice) > 0.5 {
+            speaking = false
+            if let f = firstAudioAfterVoice {
+                // 말이 끝나는 사이에 이미 번역 음성이 오기 시작함
+                record(f.timeIntervalSince(lastVoice))
+            } else {
+                awaitingSince = lastVoice
+            }
+        }
+    }
+
+    /// 메인: 번역(답) 음성 조각이 도착함
+    private func audioArrived(_ t: Date) {
+        guard isRunning, !isPaused else { return }
+        if firstAudioAfterVoice == nil && t > lastVoice { firstAudioAfterVoice = t }
+        if let a = awaitingSince {
+            awaitingSince = nil
+            record(t.timeIntervalSince(a))
+        }
+    }
+
+    private func record(_ d: Double) {
+        guard d > 0, d < 8 else { return }
+        latencies.append(d)
+        if latencies.count > 20 { latencies.removeFirst() }
+        updateLatencyText()
+    }
+
+    private func updateLatencyText() {
+        var parts: [String] = []
+        if let last = latencies.last {
+            let avg = latencies.reduce(0, +) / Double(latencies.count)
+            parts.append(String(format: "말 끝→음성 %.1f초 (평균 %.1f초, %d회)", last, avg, latencies.count))
+        } else {
+            parts.append("말 끝→음성: 말해 보면 측정돼요")
+        }
+        if let n = netRTT { parts.append(String(format: "네트워크 %.2f초", n)) }
+        if let s = setupTime { parts.append(String(format: "접속 %.1f초", s)) }
+        var text = "⏱ " + parts.joined(separator: " · ")
+        if let n = netRTT, n > 0.4 {
+            text += "\n→ 네트워크가 느려요. 와이파이↔LTE를 바꿔 보세요."
+        } else if netRTT != nil, latencies.count >= 3,
+                  latencies.reduce(0, +) / Double(latencies.count) > 1.5 {
+            text += "\n→ 네트워크는 괜찮아요. 남은 지연은 대부분 모델이 문장을 듣고 번역하는 시간이에요."
+        }
+        latency = text
+    }
+
+    /// 구글 서버까지 왕복 시간 (두 번째 요청 기준: 연결 재사용)
+    private func probeNetwork() {
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 5
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let s = URLSession.shared
+        s.dataTask(with: req) { _, _, _ in
+            let t0 = Date()
+            s.dataTask(with: req) { [weak self] _, _, err in
+                let d = Date().timeIntervalSince(t0)
+                DispatchQueue.main.async {
+                    guard let self = self, self.isRunning else { return }
+                    self.netRTT = err == nil ? d : nil
+                    self.updateLatencyText()
+                }
+            }.resume()
+        }.resume()
     }
 
     private func flush() {

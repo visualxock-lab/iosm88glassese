@@ -165,6 +165,11 @@ struct CameraLiveView: View {
                     Toggle("답을 폰 스피커로", isOn: $toSpeaker)
                         .disabled(assistant.isRunning)
                     Text(assistant.status).font(.footnote).foregroundColor(.secondary)
+                    if assistant.isRunning && !assistant.latency.isEmpty {
+                        Text(assistant.latency)
+                            .font(.caption)
+                            .foregroundColor(.blue)
+                    }
                     if !assistant.stats.isEmpty {
                         Text(assistant.stats).font(.caption).foregroundColor(.secondary)
                     }
