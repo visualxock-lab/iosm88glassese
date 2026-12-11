@@ -12,11 +12,13 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     static let shared = GlassesLink()
 
     enum ButtonAction: String, CaseIterable, Identifiable {
+        case ask = "ask"
         case photo = "photo"
         case interpret = "interpret"
         var id: String { rawValue }
         var title: String {
             switch self {
+            case .ask: return "AI에게 묻기 (안경 마이크 · 필요하면 사진도)"
             case .photo: return "안경 카메라로 찍어서 번역"
             case .interpret: return "통역 일시정지 · 재개"
             }
@@ -33,6 +35,8 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     @Published var battery: Int?               // 33F4 '0B xx' 응답 (추정)
     @Published var charging = false
     @Published var capturingNow = false         // 화면 버튼 잠금용
+    @Published var voiceStage: VoiceStage = .idle
+    @Published var lastQuestion = ""
     @Published var streaming = false            // 안경 카메라 라이브용 연속 촬영 중
     @Published var frameSeconds: Double?        // 사진 한 장에 걸린 시간
     @Published var lastFrameAt: Date?
@@ -78,7 +82,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var lastPhotoPacketLog = Date.distantPast
     private var voicePackets = 0
     private var endAfterSpeech = false
-    private enum Purpose { case translate, stream }
+    private enum Purpose { case translate, stream, voice }
     private var purpose: Purpose = .translate
     private var cameraSessionOpen = false       // 33F6 '06 … 01 04' = 안경 촬영 세션 열림
     private var captureStartedAt = Date()
@@ -95,7 +99,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     override init() {
         let d = UserDefaults.standard
-        _buttonAction = Published(initialValue: ButtonAction(rawValue: d.string(forKey: "glassesButton") ?? "") ?? .photo)
+        _buttonAction = Published(initialValue: ButtonAction(rawValue: d.string(forKey: "glassesButton") ?? "") ?? .ask)
         _autoConnect = Published(initialValue: d.bool(forKey: "glassesAuto"))
         let pp = d.integer(forKey: "glassesPhotoParam")
         _photoParam = Published(initialValue: (1...3).contains(pp) ? pp : 1)
@@ -433,6 +437,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         }
         if b == [1, 0, 1, 0, 1, 0, 1, 0, 0] {
             note("AI OFF")
+            if voiceStage == .recording { stopRecording(reason: "AI OFF") }
             return
         }
         if b.count == 10 && b[0] == 6 {
@@ -445,7 +450,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
             if type == 3 { photoPacket(v); return }
             if type == 2 {
                 voicePackets += 1
-                if voicePackets % 50 == 1 { note("음성 조각 수신 (\(voicePackets)개, 아직 사용 안 함)") }
+                voicePacket(v)
                 return
             }
         }
@@ -457,7 +462,17 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
             note("안경 카메라 라이브 중이라 버튼은 무시해요")
             return
         }
+        if voiceStage == .recording {        // 말하는 중에 다시 누르면 질문 끝
+            stopRecording(reason: "버튼")
+            return
+        }
+        if voiceStage != .idle {
+            note("이전 질문을 처리하는 중이에요")
+            return
+        }
         switch buttonAction {
+        case .ask:
+            startVoice()
         case .photo:
             capture()
         case .interpret:
@@ -486,7 +501,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     private func endAISession() {
         // 다른 촬영이 진행 중이면 닫지 않음 (닫으면 사진 전송이 중간에 끊김)
-        guard ready, !capturing, !streaming else { return }
+        guard ready, !capturing, !streaming, voiceStage == .idle || voiceStage == .answering else { return }
         write(chCmd, command(5, 0)) { _ in }
     }
 
@@ -494,7 +509,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     /// 안경 카메라로 한 장 찍어서 번역 (AI 버튼 또는 화면의 시험 버튼)
     func capture() {
-        guard ready, !capturing, !streaming else {
+        guard ready, !capturing, !streaming, voiceStage == .idle else {
             note(streaming ? "안경 카메라 라이브 중이에요" : capturing ? "이미 촬영 중" : "안경이 준비되지 않았어요")
             return
         }
@@ -552,6 +567,8 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
                 switch purpose {
                 case .translate:
                     analyze(jpeg)
+                case .voice:
+                    voicePhoto(jpeg)
                 case .stream:
                     streamFailures = 0
                     streamUseFull = false
@@ -589,8 +606,250 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.nextStreamFrame() }
             return
         }
+        if purpose == .voice {
+            voiceAnswerWithoutPhoto()
+            return
+        }
         busy = ""
         say("사진을 받지 못했어요.")
+    }
+
+    // MARK: - AI에게 묻기 (안경 마이크 → Gemini → 안경 스피커, 필요하면 안경 사진)
+
+    enum VoiceStage: String {
+        case idle, starting, recording, stopping, thinking, looking, answering
+    }
+
+    private var voiceToken = 0
+    private var voiceFrames: [Data] = []
+    private var voiceStartedAt = Date()
+    private var frameSizes: [(Date, Int)] = []     // 말 끝 판단용 (프레임 크기)
+    private var speechSeen = false
+    private var quietSince: Date?
+    private var questionOgg: Data?
+    private var lastSizeLog = Date.distantPast
+
+    /// AI 버튼 또는 화면 버튼
+    func startVoice() {
+        guard ready, !capturing, !streaming, voiceStage == .idle else {
+            note("지금은 질문을 시작할 수 없어요 (\(voiceStage.rawValue))")
+            return
+        }
+        if settings?.apiKey.isEmpty ?? true { note("Gemini API 키가 없어요"); return }
+        speaker?.stop()
+        voiceToken += 1
+        let token = voiceToken
+        voiceStage = .starting
+        voiceFrames = []
+        frameSizes = []
+        speechSeen = false
+        quietSince = nil
+        busy = "🎙 마이크 준비 중"
+        beginBackground()
+        note("질문 시작: 01 → (1초) → 08 01")
+        // 공식 앱 순서: 01 → 응답 후 1초 → 08 01(마이크 켜기)
+        write(chCmd, command(1, 2)) { [weak self] ok in
+            guard let self = self, token == self.voiceToken else { return }
+            guard ok else { self.voiceFail("세션 시작 실패"); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                guard token == self.voiceToken, self.voiceStage == .starting else { return }
+                self.write(self.chCmd, self.command(8, 1)) { ok2 in
+                    guard token == self.voiceToken else { return }
+                    guard ok2 else { self.voiceFail("마이크 켜기 실패"); return }
+                    self.voiceStage = .recording
+                    self.voiceStartedAt = Date()
+                    self.busy = "🎙 듣는 중 · 말이 끝나면 저절로 멈춰요"
+                    self.note("마이크 켜짐 · 말하세요")
+                    self.watchRecording(token)
+                }
+            }
+        }
+        // 전체 안전장치: 60초 안에 끝나지 않으면 정리
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+            guard let self = self, token == self.voiceToken, self.voiceStage != .idle, self.voiceStage != .answering else { return }
+            self.voiceFail("시간 초과")
+        }
+    }
+
+    private func voicePacket(_ v: Data) {
+        guard voiceStage == .recording else {
+            if voicePackets % 50 == 1 { note("음성 조각 (질문 중 아님, 무시)") }
+            return
+        }
+        guard let fs = GlassesVoice.frames(v) else {
+            note("음성 조각 형식이 달라요 (\(v.count)B) \(GlassesLink.hex(v))")
+            return
+        }
+        let now = Date()
+        for f in fs {
+            voiceFrames.append(f)
+            frameSizes.append((now, f.count))
+        }
+        if now.timeIntervalSince(lastSizeLog) > 1 {
+            lastSizeLog = now
+            let recent = frameSizes.suffix(25).map { $0.1 }
+            if let mn = recent.min(), let mx = recent.max() {
+                note("음성 \(voiceFrames.count)프레임 · 최근 크기 \(mn)~\(mx)B")
+            }
+        }
+    }
+
+    /// 말 끝 판단: Opus는 조용하면 프레임이 작아짐. 크기 변화가 없으면(고정 비트레이트) 버튼·시간으로만 끝냄
+    private func watchRecording(_ token: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self = self, token == self.voiceToken, self.voiceStage == .recording else { return }
+            let now = Date()
+            let elapsed = now.timeIntervalSince(self.voiceStartedAt)
+            if elapsed > 15 { self.stopRecording(reason: "15초 제한"); return }
+            let sizes = self.frameSizes.map { $0.1 }
+            if sizes.count >= 25 {
+                let sorted = sizes.sorted()
+                let floor = sorted[sorted.count / 10]                    // 조용할 때 크기 (하위 10%)
+                let peak = sorted[sorted.count * 9 / 10]                 // 말할 때 크기 (상위 10%)
+                let variable = peak >= floor + 8 && peak >= floor * 3 / 2
+                if variable {
+                    let threshold = floor + max(4, (peak - floor) / 3)
+                    let last = self.frameSizes.filter { now.timeIntervalSince($0.0) < 0.3 }.map { $0.1 }
+                    let loud = (last.max() ?? 0) > threshold
+                    if loud {
+                        self.speechSeen = true
+                        self.quietSince = nil
+                    } else if self.speechSeen {
+                        if self.quietSince == nil { self.quietSince = now }
+                        if let q = self.quietSince, now.timeIntervalSince(q) > 1.2 {
+                            self.stopRecording(reason: "말 끝남")
+                            return
+                        }
+                    }
+                }
+                if !self.speechSeen && elapsed > 7 && variable {
+                    self.stopRecording(reason: "말소리 없음")
+                    return
+                }
+            }
+            if self.voiceFrames.isEmpty && elapsed > 4 {
+                self.voiceFail("안경 마이크 소리가 안 와요")
+                return
+            }
+            self.watchRecording(token)
+        }
+    }
+
+    /// 화면의 '질문 끝' 버튼
+    func finishQuestion() { stopRecording(reason: "화면 버튼") }
+
+    private func stopRecording(reason: String) {
+        guard voiceStage == .recording else { return }
+        voiceStage = .stopping
+        let token = voiceToken
+        note("녹음 끝 (\(reason)) · \(voiceFrames.count)프레임")
+        busy = "🤔 생각 중"
+        write(chCmd, command(8, 0)) { [weak self] _ in
+            guard let self = self, token == self.voiceToken else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.askGemini(token) }
+        }
+    }
+
+    private func askGemini(_ token: Int) {
+        guard token == voiceToken, voiceStage == .stopping else { return }
+        guard voiceFrames.count >= 10, let settings = settings else {
+            voiceFail("질문이 너무 짧아요")
+            return
+        }
+        voiceStage = .thinking
+        let ogg = OggOpusWriter.make(packets: voiceFrames)
+        questionOgg = ogg
+        let secs = Double(voiceFrames.reduce(0) { $0 + GlassesVoice.samples($1) }) / 48000
+        note(String(format: "음성 %.1f초 (%dKB) → Gemini", secs, ogg.count / 1024))
+        let prompt = """
+        첨부 음성은 스마트 안경을 쓴 사용자의 질문이야. 한국어로 받아쓰고 답해.
+        눈앞의 물체·글자·장면을 봐야만 답할 수 있으면 capture를 true로 하고 answer는 비워 둬. 그 밖의 질문은 capture를 false로 하고 바로 답해.
+        음성이 불분명하면 다시 말해 달라고 답해.
+        반드시 JSON 하나만 출력: {"question":"받아쓴 질문","capture":false,"answer":"답"}
+        \(settings.extraInstruction())
+        \(AppSettings.speechRule)
+        """
+        let audio: [String: Any] = ["inline_data": ["mime_type": "audio/ogg", "data": ogg.base64EncodedString()]]
+        let contents: [[String: Any]] = [["role": "user", "parts": [audio, ["text": prompt]]]]
+        let key = settings.apiKey, model = settings.model
+        Task { @MainActor in
+            do {
+                let raw = try await GeminiClient.generate(apiKey: key, model: model, contents: contents, json: true)
+                guard token == self.voiceToken else { return }
+                let (q, capture, answer) = GlassesLink.parseAnswer(raw)
+                self.lastQuestion = q
+                self.note("질문: \(q) · 사진 필요: \(capture)")
+                if capture {
+                    self.voiceStage = .looking
+                    self.busy = "📷 보는 중"
+                    self.purpose = .voice
+                    self.shoot(full: false, timeout: 15)   // 01로 세션이 열려 있어서 04만
+                } else {
+                    self.voiceFinish(answer.isEmpty ? raw : answer, question: q)
+                }
+            } catch {
+                guard token == self.voiceToken else { return }
+                self.voiceFail("Gemini 오류: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func voicePhoto(_ jpeg: Data) {
+        guard voiceStage == .looking, let settings = settings, let ogg = questionOgg else { return }
+        let token = voiceToken
+        busy = "🤔 사진 보고 생각 중"
+        let prompt = "첨부한 음성 질문에 대해, 함께 첨부한 안경 카메라 사진을 근거로 한국어로 답해.\n" + GlassesLink.lowResNote + "\n" + settings.extraInstruction() + "\n" + AppSettings.speechRule
+        let parts: [[String: Any]] = [
+            ["inline_data": ["mime_type": "audio/ogg", "data": ogg.base64EncodedString()]],
+            ["inline_data": ["mime_type": "image/jpeg", "data": jpeg.base64EncodedString()]],
+            ["text": prompt],
+        ]
+        let key = settings.apiKey, model = settings.model
+        Task { @MainActor in
+            do {
+                let ans = try await GeminiClient.generate(apiKey: key, model: model, contents: [["role": "user", "parts": parts]])
+                guard token == self.voiceToken else { return }
+                self.voiceFinish(ans, question: self.lastQuestion)
+            } catch {
+                guard token == self.voiceToken else { return }
+                self.voiceFail("Gemini 오류: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func voiceAnswerWithoutPhoto() {
+        guard voiceStage == .looking else { return }
+        voiceFinish("사진을 받지 못해서 답하기 어려워요. 다시 한 번 물어봐 주세요.", question: lastQuestion)
+    }
+
+    private func voiceFinish(_ answer: String, question: String) {
+        voiceStage = .answering
+        lastAnswer = answer
+        note("답: \(answer.prefix(60))")
+        TripLog.shared.add(kind: .camera, title: question.isEmpty ? String(answer.prefix(40)) : question,
+                           text: "안경 질문: \(question)\n답: \(answer)")
+        say(answer)
+    }
+
+    private func voiceFail(_ why: String) {
+        note("질문 실패: \(why)")
+        let wasRecording = voiceStage == .recording || voiceStage == .starting
+        voiceToken += 1
+        voiceStage = .answering
+        if wasRecording { write(chCmd, command(8, 0)) { _ in } }
+        say(why.hasPrefix("Gemini") ? "답을 받지 못했어요." : why + ".")
+    }
+
+    /// {"question","capture","answer"} 읽기 (코드블록이 섞여 와도)
+    static func parseAnswer(_ raw: String) -> (String, Bool, String) {
+        var t = raw
+        if let a = t.firstIndex(of: "{"), let b = t.lastIndex(of: "}"), a < b { t = String(t[a...b]) }
+        guard let d = t.data(using: .utf8),
+              let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return ("", false, raw) }
+        let q = o["question"] as? String ?? ""
+        let c = (o["capture"] as? Bool) ?? ((o["capture"] as? String) == "true")
+        let a = o["answer"] as? String ?? ""
+        return (q, c, a)
     }
 
     // MARK: - 안경 카메라 라이브 (사진을 쉬지 않고 계속 찍어서 넘김)
@@ -624,8 +883,8 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     private func nextStreamFrame() {
         guard streaming, ready, !capturing else { return }
-        // 세션이 열려 있으면 04만 보내서 1초쯤 아낌 (안 되면 다음엔 01부터)
-        shoot(full: streamUseFull || !cameraSessionOpen, timeout: 15)
+        // 04만 보내는 지름길은 이 안경에서 안 됨(사진이 안 와서 15초씩 낭비) → 항상 01 → 04
+        shoot(full: true, timeout: 20)
     }
 
     private func analyze(_ jpeg: Data) {
@@ -669,6 +928,7 @@ final class GlassesLink: NSObject, ObservableObject, CBCentralManagerDelegate, C
         guard endAfterSpeech else { return }
         endAfterSpeech = false
         busy = ""
+        if voiceStage == .answering { voiceStage = .idle; voiceToken += 1 }
         endAISession()   // 공식 앱처럼 답을 다 읽으면 05로 AI 세션 종료
         endBackground()
     }
@@ -804,6 +1064,10 @@ struct GlassesLinkView: View {
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
+                Button(link.voiceStage == .recording ? "🛑 질문 끝" : "🎙 지금 물어보기 (시험)") {
+                    if link.voiceStage == .recording { link.finishQuestion() } else { link.startVoice() }
+                }
+                .disabled(!link.ready || link.streaming || (link.voiceStage != .idle && link.voiceStage != .recording))
                 Button("📷 지금 안경으로 찍어 보기 (시험)") { link.capture() }
                     .disabled(!link.ready || link.streaming || link.capturingNow)
             }
@@ -826,6 +1090,7 @@ struct GlassesLinkView: View {
                     if let img = link.lastImage {
                         Image(uiImage: img).resizable().scaledToFit().frame(maxHeight: 260)
                     }
+                    if !link.lastQuestion.isEmpty { Text("질문: " + link.lastQuestion).font(.footnote).foregroundColor(.secondary) }
                     if !link.lastAnswer.isEmpty { Text(link.lastAnswer) }
                 }
             }
